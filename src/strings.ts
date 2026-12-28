@@ -264,7 +264,7 @@ export class StringTranslations {
    * @example
    * await strings.overrides('fr', { scope: 'app' })
    */
-  overrides(
+  async overrides(
     locale: string,
     options: { readonly scope?: ScopeName } = {},
   ): Promise<OverrideRecord[]> {

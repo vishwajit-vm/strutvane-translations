@@ -38,7 +38,13 @@ import {
   tableSingular,
 } from '../src/names.ts'
 import { mayRecord } from '../src/policy.ts'
-import { MAX_MATCH_LENGTH, MAX_SORT, sortByTranslation, whereTranslation } from '../src/query.ts'
+import {
+  MAX_MATCH_LENGTH,
+  MAX_SORT,
+  sortByTranslation,
+  type TranslationConstraint,
+  whereTranslation,
+} from '../src/query.ts'
 import { lookupLocales, resolveTemplate } from '../src/resolve.ts'
 import { missingScreen, screenRegistrations, stringsScreen } from '../src/screens.ts'
 import { isPlainObject, matchesPrefix, resolveSettings } from '../src/settings.ts'
@@ -754,15 +760,22 @@ describe('query helpers', () => {
   type Call = [string, ...unknown[]]
   function fakeQuery() {
     const calls: Call[] = []
-    const constraint = {
-      where: (...args: unknown[]) => (calls.push(['where', ...args]), constraint),
-      whereIn: (...args: unknown[]) => (calls.push(['whereIn', ...args]), constraint),
-      whereStartsWith: (...args: unknown[]) => (
-        calls.push(['whereStartsWith', ...args]), constraint
-      ),
+    const constraint: TranslationConstraint = {
+      where(...args: unknown[]) {
+        calls.push(['where', ...args])
+        return constraint
+      },
+      whereIn(...args: unknown[]) {
+        calls.push(['whereIn', ...args])
+        return constraint
+      },
+      whereStartsWith(...args: unknown[]) {
+        calls.push(['whereStartsWith', ...args])
+        return constraint
+      },
     }
     const query = {
-      whereHas(relation: string, constrain: (q: typeof constraint) => void) {
+      whereHas(relation: string, constrain: (q: TranslationConstraint) => void) {
         calls.push(['whereHas', relation])
         constrain(constraint)
         return 'self' as const

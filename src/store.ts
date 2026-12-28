@@ -61,14 +61,6 @@ export class OverrideStore {
     return out
   }
 
-  /** One override, or `undefined`. */
-  find(scope: OverrideScope, locale: string, key: string): Promise<OverrideRecord | undefined> {
-    return this.#in(scope, async (model) => {
-      const row = await match(model, locale, key)
-      return row === undefined ? undefined : recordOf(row)
-    })
-  }
-
   /** Insert or update one override. */
   upsert(
     scope: OverrideScope,
@@ -122,11 +114,11 @@ export class OverrideStore {
   }
 
   /** Run `work` on the scope's model, inside the scope's tenant for the tenant table. */
-  #in<T>(scope: OverrideScope, work: (model: RowModel) => Promise<T>): Promise<T> {
+  async #in<T>(scope: OverrideScope, work: (model: RowModel) => Promise<T>): Promise<T> {
     if (scope.kind === 'app') return work(rowModel(OVERRIDES_TABLE))
     const active = currentTenant()
     if (active !== undefined && active.toLowerCase() !== scope.tenant.toLowerCase())
-      return Promise.reject(new TranslationsError('translations_tenant_required'))
+      throw new TranslationsError('translations_tenant_required')
     const model = rowModel(TENANT_OVERRIDES_TABLE)
     return active !== undefined ? work(model) : runWithTenant(scope.tenant, () => work(model))
   }
