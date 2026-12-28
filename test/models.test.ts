@@ -94,9 +94,8 @@ describe.each(['sqlite', 'pglite'] as const)('model content on %s', (engine) => 
         'translations_not_translatable',
       )
       expect(await codeOf(s.translationsOf({}))).toBe('translations_not_translatable')
-      expect(await s.content.find('posts', 'x y')).toBeUndefined()
-      expect(await s.content.find('users', '1')).toBeUndefined()
       expect(() => s.register({ table: 'users', prototype: {} })).toThrow()
+      expect(() => s.register({} as never)).toThrow()
     })
   })
 

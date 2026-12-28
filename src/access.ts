@@ -88,3 +88,39 @@ export async function allowed(
     return false
   }
 }
+
+/**
+ * The listed fields of `table` that `actor` may read through the model routes: the intersection
+ * with `PermissionProvider.filterableFields(actor, table)` when the provider implements it (the
+ * framework's rule for the readable fields of a resource), else every listed field. A provider
+ * that throws, takes longer than {@link PERMISSION_TIMEOUT_MS} or answers anything but a set
+ * allows no field (fail closed). No provider bound: every listed field (the record's policy
+ * already decided who sees the record).
+ *
+ * @example
+ * await readableFields(options, actor, 'posts', ['title', 'body']) // Set { 'title' }
+ */
+export async function readableFields(
+  options: AccessOptions,
+  actor: Actor,
+  table: string,
+  fields: readonly string[],
+): Promise<ReadonlySet<string>> {
+  const provider = options.permissions()
+  const listed = provider?.filterableFields
+  if (provider === undefined || typeof listed !== 'function') return new Set(fields)
+  try {
+    const answer: unknown = await withTimeout(
+      () => listed.call(provider, actor, table),
+      PERMISSION_TIMEOUT_MS,
+    )
+    if (!(answer instanceof Set)) throw new TypeError('filterableFields answered no set')
+    return new Set(fields.filter((field) => answer.has(field)))
+  } catch (error) {
+    options.logger.warn('translations: a field-rules check failed; no field is served', {
+      table,
+      error: errorName(error),
+    })
+    return new Set()
+  }
+}

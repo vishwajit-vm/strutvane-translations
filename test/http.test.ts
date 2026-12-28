@@ -2,6 +2,7 @@
  * The JSON API as an attacker sees it: deny by default, scope from the request, no enumeration,
  * strict queries and bodies, XSS payloads refused, oversized imports, the bundle's caching.
  */
+import { sql } from '@strutvane/framework/database'
 import { describe, expect, it } from 'vitest'
 import { actor, Post, TENANT_A, TENANT_B, translationsApp } from './helpers/app.ts'
 
@@ -405,13 +406,24 @@ describe('tenancy', () => {
     })
   })
 
-  it('a team member outside the team gets tenant_required', async () => {
-    // The actor is bound to a tenant but the request has none: refused, never the app scope.
+  it('a request with a tenant while tenancy reads as off is refused, never the app scope', async () => {
+    // The request carries a tenant (the app's hook resolved one) but tenancy is off: 503, logged.
     const app = await translationsApp({ tenancy: false })
     const bound = actor('s2', ['translator'], TENANT_A)
-    const res = await app.json('GET', `${BASE}/strings`, { actor: bound })
-    expect(res.status).toBe(403)
-    expect(res.body['code']).toBe('translations_tenant_required')
+    for (const [method, path, body] of [
+      ['GET', `${BASE}/strings`, undefined],
+      ['PUT', `${BASE}/strings/fr~nav.settings`, { value: 'Réglages' }],
+      ['GET', `${BASE}/bundle?locale=fr`, undefined],
+      ['GET', `${BASE}/models/posts/1`, undefined],
+    ] as const) {
+      const res = await app.json(method, path, {
+        actor: bound,
+        ...(body === undefined ? {} : { body }),
+      })
+      expect([res.status, res.body['code']], path).toEqual([503, 'translations_unavailable'])
+    }
+    expect(app.logger.messages('warn').some((m) => m.includes('tenancy reads as off'))).toBe(true)
+    expect(await app.raw(sql`SELECT * FROM translation_overrides`)).toEqual([])
   })
 })
 
@@ -497,15 +509,31 @@ describe('model routes', () => {
     ).toBe(200)
   })
 
-  it('serves only tables whose class the app registered, and needs a tenant in a tenancy app', async () => {
-    const t = await translationsApp({ registerModels: false })
+  it('answers 404 on framework 0.5.8 (no model catalog), even for a registered class, and needs a tenant in a tenancy app', async () => {
+    const t = await translationsApp({ catalog: false, registerModels: true })
     const id = await t.as(undefined, async () =>
       Number((await Post.forceCreate({ title: 'A', owner_id: 'u1' }))['id']),
     )
-    const owner = actor('u1')
-    expect((await t.json('GET', `${BASE}/models/posts/${id}`, { actor: owner })).status).toBe(404)
-    await t.json('GET', `${BASE}/models/posts/${id}`, { actor: owner })
-    expect(t.logger.messages('warn').filter((m) => m.includes('register(<Model>)'))).toHaveLength(1)
+    const admin = actor('u1', ['admin'])
+    for (const method of ['GET', 'DELETE'] as const) {
+      const path = method === 'GET' ? `${BASE}/models/posts/${id}` : `${BASE}/models/posts/${id}/fr`
+      expect((await t.json(method, path, { actor: admin })).status).toBe(404)
+    }
+    expect(
+      (
+        await t.json('PUT', `${BASE}/models/posts/${id}/fr`, {
+          actor: admin,
+          body: { fields: { title: 'x' } },
+        })
+      ).status,
+    ).toBe(404)
+    expect(
+      t.logger.messages('warn').filter((m) => m.includes('need the framework’s model catalog')),
+    ).toHaveLength(1)
+    // App code still translates through the registered class.
+    await t.as(undefined, (s) =>
+      s.setTranslations({ table: 'posts', id }, 'fr', { title: 'Salut' }),
+    )
     const tenancy = await translationsApp({ tenancy: true })
     const platform = actor('admin', ['admin'])
     const res = await tenancy.json('GET', `${BASE}/models/posts/1`, { actor: platform })

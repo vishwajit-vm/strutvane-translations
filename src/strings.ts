@@ -10,14 +10,29 @@
  * so a broken migration can't take every page down with it. The admin reads and every write do
  * fail (`translations_unavailable`), so nobody edits blind.
  *
+ * **Tenancy is read like the runtime** (the provider resolves it at boot). A current tenant while
+ * tenancy reads as off is refused (`translations_unavailable`, logged), never treated as the app
+ * scope: the tenant would otherwise read and write overrides for every team.
+ *
+ * **Every write is one info log line** (`set`, `forget`, `import`): locale, key or count, scope,
+ * tenant and actor id, never the value.
+ *
+ * **Rows without an override carry the boot time as `updatedAt`** (when the code catalogs were
+ * loaded): the screens' list contract needs a time on every row (RFC §8).
+ *
  * @module
  */
 import { createHash } from 'node:crypto'
 import type { Logger, ValidationIssue } from '@strutvane/framework/contracts'
-import { baseLanguage, formatMessage, type MessageParam } from '@strutvane/framework/core'
+import {
+  baseLanguage,
+  currentContext,
+  formatMessage,
+  type MessageParam,
+} from '@strutvane/framework/core'
 import { currentTenant } from '@strutvane/framework/database'
 import type { Dictionary, OverrideCache, OverrideScope, UpdateTimes } from './cache.ts'
-import type { SourceCatalog } from './catalog.ts'
+import { isFrameworkRendered, type SourceCatalog } from './catalog.ts'
 import { errorName, invalid, issue, MAX_ISSUES, TranslationsError } from './errors.ts'
 import { CATALOG_KEY, refOf } from './names.ts'
 import { type LocaleOverrides, lookupLocales, type Origin, resolveTemplate } from './resolve.ts'
@@ -54,7 +69,7 @@ export interface Bundle {
  * One row of the strings list.
  *
  * @example
- * const row: StringRow = { ref: 'fr~nav.home', key: 'nav.home', locale: 'fr', value: 'Accueil', origin: 'app', overridden: true, updatedAt: null }
+ * const row: StringRow = { ref: 'fr~nav.home', key: 'nav.home', locale: 'fr', value: 'Accueil', origin: 'app', overridden: true, updatedAt: '2026-12-29T10:00:00.000Z' }
  */
 export interface StringRow {
   readonly ref: string
@@ -64,7 +79,8 @@ export interface StringRow {
   readonly origin: Origin
   /** An override of exactly this locale exists in a scope the caller reads. */
   readonly overridden: boolean
-  readonly updatedAt: string | null
+  /** When an override of this row last changed, else when the app booted (ISO 8601). */
+  readonly updatedAt: string
 }
 
 /**
@@ -126,7 +142,10 @@ export interface StringOptions {
   readonly catalog: SourceCatalog
   readonly store: OverrideStore
   readonly cache?: OverrideCache
-  readonly tenancy: boolean
+  /** Does the app use tenancy? Read per call: the provider resolves it at boot. */
+  readonly tenancy: () => boolean
+  /** When the app booted (epoch ms): the `updatedAt` of rows without an override. */
+  readonly bootedAt?: () => number
   /** Runs `work` once the current transaction commits (at once outside one). */
   readonly afterCommit: (work: () => Promise<void>) => Promise<void>
   readonly logger?: Logger
@@ -158,7 +177,7 @@ export class StringTranslations {
    * @throws TranslationsError `translations_tenant_required`
    */
   scope(requested?: ScopeName): OverrideScope {
-    const tenant = this.#o.tenancy ? currentTenant() : undefined
+    const tenant = this.#tenant()
     if (requested === 'app') return { kind: 'app' }
     if (requested === 'tenant' || tenant !== undefined) {
       if (tenant === undefined) throw new TranslationsError('translations_tenant_required')
@@ -180,6 +199,11 @@ export class StringTranslations {
     options: { readonly locale?: string } = {},
   ): Promise<string> {
     const locale = this.#readLocale(options.locale)
+    if (isFrameworkRendered(key)) {
+      // Code only: the framework renders these keys itself, so no override may reword them.
+      const code = this.#o.catalog.code(key, locale)
+      return code === undefined ? key : formatMessage(code, params, locale).text
+    }
     const loaded = await this.#loaded(locale, true)
     const { template } = resolveTemplate(key, locale, this.#o.catalog, (l) => loaded.get(l))
     return template === undefined ? key : formatMessage(template, params, locale).text
@@ -207,6 +231,12 @@ export class StringTranslations {
       const { template } = resolveTemplate(key, canonical, this.#o.catalog, (l) => loaded.get(l))
       if (template !== undefined) messages[key] = template
     }
+    // The keys the framework renders: from code only (never overridable, RFC §4.2).
+    for (const key of this.#o.catalog.frameworkKeys()) {
+      if (!matchesPrefix(key, include)) continue
+      const template = this.#o.catalog.code(key, canonical)
+      if (template !== undefined) messages[key] = template
+    }
     const body = JSON.stringify({ locale: canonical, messages })
     const etag = `"${createHash('sha256').update(body).digest('base64url')}"`
     return { locale: canonical, messages, etag, body }
@@ -228,14 +258,10 @@ export class StringTranslations {
     const scope = this.scope(options.scope)
     const checked = this.checkEntry(locale, key, value, ['value'])
     if ('issues' in checked) throw invalid(checked.issues)
-    const record = await this.#o.store.upsert(
-      scope,
-      checked.locale,
-      key,
-      checked.value,
-      options.by ?? null,
-    )
+    const by = options.by ?? actorId()
+    const record = await this.#o.store.upsert(scope, checked.locale, key, checked.value, by)
     await this.#invalidate(scope, checked.locale)
+    this.#logWrite('translations: override set', scope, by, { locale: checked.locale, key })
     return record
   }
 
@@ -248,13 +274,19 @@ export class StringTranslations {
   async forget(
     locale: string,
     key: string,
-    options: { readonly scope?: ScopeName } = {},
+    options: { readonly scope?: ScopeName; readonly by?: string | null } = {},
   ): Promise<boolean> {
     const scope = this.scope(options.scope)
     const canonical = this.#writableLocale(locale)
     if (!CATALOG_KEY.test(key)) return false
     const removed = await this.#o.store.remove(scope, canonical, key)
-    if (removed) await this.#invalidate(scope, canonical)
+    if (removed) {
+      await this.#invalidate(scope, canonical)
+      this.#logWrite('translations: override removed', scope, options.by ?? actorId(), {
+        locale: canonical,
+        key,
+      })
+    }
     return removed
   }
 
@@ -409,11 +441,14 @@ export class StringTranslations {
         removed: 0,
         dryRun: true,
       }
-    const result = await this.#o.store.write(scope, locale, entries, {
-      replace,
-      by: options.by ?? null,
-    })
+    const by = options.by ?? actorId()
+    const result = await this.#o.store.write(scope, locale, entries, { replace, by })
     await this.#invalidate(scope, locale)
+    this.#logWrite('translations: overrides imported', scope, by, {
+      locale,
+      written: result.written,
+      removed: result.removed,
+    })
     return { locale, scope: scope.kind, ...result, dryRun: false }
   }
 
@@ -494,7 +529,7 @@ export class StringTranslations {
       value: template ?? key,
       origin,
       overridden,
-      updatedAt: times.get(key) ?? null,
+      updatedAt: times.get(key) ?? this.bootTime(),
     }
   }
 
@@ -549,9 +584,49 @@ export class StringTranslations {
     }
   }
 
+  /**
+   * The `updatedAt` of rows nobody changed: when the app booted and the code catalogs were loaded.
+   *
+   * @example
+   * strings.bootTime() // '2026-12-29T10:00:00.000Z'
+   */
+  bootTime(): string {
+    return new Date(this.#o.bootedAt?.() ?? 0).toISOString()
+  }
+
+  /**
+   * The current tenant, when tenancy is on. A tenant while tenancy reads as off is refused: it is
+   * never read as the app scope (a team would change text for every team).
+   */
+  #tenant(): string | undefined {
+    const tenant = currentTenant()
+    if (this.#o.tenancy()) return tenant
+    if (tenant !== undefined) {
+      this.#o.logger?.warn('translations: a tenant is active but tenancy reads as off; refused', {
+        hint: 'Turn tenancy on in config/tenancy.ts (enabled: true), or run the work outside a tenant.',
+      })
+      throw new TranslationsError('translations_unavailable')
+    }
+    return undefined
+  }
+
+  #logWrite(
+    message: string,
+    scope: OverrideScope,
+    by: string | null,
+    fields: Readonly<Record<string, string | number>>,
+  ): void {
+    this.#o.logger?.info(message, {
+      ...fields,
+      scope: scope.kind,
+      tenant: scope.kind === 'tenant' ? scope.tenant : null,
+      actor: by,
+    })
+  }
+
   /** The scopes whose overrides a read sees: the app's, and the current tenant's. */
   #readScopes(): readonly OverrideScope[] {
-    const tenant = this.#o.tenancy ? currentTenant() : undefined
+    const tenant = this.#tenant()
     return tenant === undefined ? [{ kind: 'app' }] : [{ kind: 'app' }, { kind: 'tenant', tenant }]
   }
 
@@ -588,6 +663,12 @@ export class StringTranslations {
       hint: 'Run node strut migrate (node strut install:translations writes the migration).',
     })
   }
+}
+
+/** The id of the actor of the current request or job, for app code that names none. */
+function actorId(): string | null {
+  const id = currentContext()?.actor?.id
+  return typeof id === 'string' && id !== '' ? id : null
 }
 
 function own(dictionary: Dictionary | undefined, key: string): string | null {

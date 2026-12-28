@@ -10,6 +10,11 @@
 - 2026-12-29, head 7156afa, lane c: `npm ci` then `npm run ci` 3x in a row green, 165 tests each; coverage 97.39 / 93.85 / 99.7 / 98.17 (statements / branches / functions / lines) *(agent-reported)*.
 - Security review done; every finding fixed with a regression test.
 
+## RFC-0039 §17 follow-ups (in progress, 2026-12-29)
+- Done in code (wip commit): 1 model routes only with ModelCatalogToken (`src/records.ts`, PolicyRegistry lookup removed, `register()` deprecated, `plainRows`, model-name mismatch → `translations_invalid_config` at boot or first use); 2 hidden fields refused + `filterableFields` on model reads/writes/deletes; 3 framework-rendered keys (`errors.*`, `validation.*`) not overridable, bundle serves them from code; 4 boot time as `updatedAt`; 5 installer: table-clash refusal, computed-tenancy refusal, auth `wildcardExclude`; `translations:table` refuses an existing side table and non-text fields; 6 tenancy read like the runtime, tenant while tenancy off → 503; 7 fallbackLocale = framework's, `und` refused; 8 503 only for database failures, issue messages in the catalog; 9 info log per write + per-process cache warning; 10 bundle locale from the framework's negotiated locale; 11 `sortByTranslation` `@experimental`.
+- Half-done: new tests for items 1–10 (`test/followups.test.ts`), README (items 12 MySQL note, 13), changeset, CLAUDE.md, security review, gate 3×.
+- How to verify: `npm ci && npm run ci`.
+
 ## Next
 - Package PR held until RFC-0039 (hub#97) is accepted; GitHub CI on the PR.
 

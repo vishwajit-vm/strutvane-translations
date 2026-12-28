@@ -187,9 +187,12 @@ describe('provider', () => {
   })
 })
 
+/** The side tables the helper migrates, left out of the snapshot: "not created yet". */
+const SIDE_TABLES = ['post_translations', 'project_translations']
+
 describe('translations:table', () => {
   it('writes the side table once, with the parent key type and tenancy', async () => {
-    const fx = await translationsApp({ tenancy: true })
+    const fx = await translationsApp({ tenancy: true, hiddenTables: SIDE_TABLES })
     const { out, lines } = output()
     const table = command(fx, 'translations:table')
     const first = (await table.run({ args: { table: 'posts' }, flags: {}, out })) as {
@@ -217,7 +220,7 @@ describe('translations:table', () => {
   it('follows the parent table’s tenancy, not the override tables', async () => {
     const fx = await translationsApp({
       tenancy: true,
-      hiddenTables: ['tenant_translation_overrides'],
+      hiddenTables: ['tenant_translation_overrides', ...SIDE_TABLES],
     })
     const { out } = output()
     const result = (await command(fx, 'translations:table').run({
@@ -227,7 +230,7 @@ describe('translations:table', () => {
     })) as { data: { file: string } }
     const folder = join(fx.basePath, 'database', 'migrations')
     expect(readFileSync(join(folder, result.data.file), 'utf8')).toContain('t.tenant()')
-    const plain = await translationsApp()
+    const plain = await translationsApp({ hiddenTables: SIDE_TABLES })
     const global = (await command(plain, 'translations:table').run({
       args: { table: 'posts' },
       flags: {},

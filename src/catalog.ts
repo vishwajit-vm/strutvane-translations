@@ -12,6 +12,13 @@
  * - apps add sources the server doesn't load itself (the ui's English catalog, say) with
  *   {@link SourceCatalog.register}.
  *
+ * **Keys the framework renders are not overridable** (RFC §4.2): validation issue messages
+ * (`validation.*`) and the problem catalog (`errors.*`) appear in every server `Problem`, which
+ * the framework renders from its own catalogs. An override would reach the bundle but never
+ * those responses, so one key would read two ways (D22). They are left out of {@link keys} (so
+ * `set`, `import`, `missing()` and the screens never see them) and served in the bundle from code
+ * only ({@link SourceCatalog.frameworkKeys}).
+ *
  * Everything is computed once per locale and kept in process: the code catalogs don't change
  * while the app runs. {@link SourceCatalog.register} clears what was computed.
  *
@@ -27,7 +34,23 @@ import { TranslationsError } from './errors.ts'
 import { CATALOG_KEY } from './names.ts'
 
 /** A locale no catalog defines, so `missingKeys` of it lists every key (see the module docs). */
-const NO_LOCALE = 'und'
+export const NO_LOCALE = 'und'
+
+/** Key prefixes the framework renders itself (see the module docs). */
+export const FRAMEWORK_RENDERED_PREFIXES: readonly string[] = Object.freeze([
+  'errors.',
+  'validation.',
+])
+
+/**
+ * Does the framework render `key` into its own responses (so it can't be overridden in 0.1)?
+ *
+ * @example
+ * isFrameworkRendered('validation.required') // true
+ */
+export function isFrameworkRendered(key: string): boolean {
+  return FRAMEWORK_RENDERED_PREFIXES.some((prefix) => key.startsWith(prefix))
+}
 
 /**
  * The code catalogs, as this package reads them.
@@ -42,6 +65,7 @@ export class SourceCatalog {
   /** Registered sources: locale → key → template. */
   readonly #extra = new Map<string, Map<string, string>>()
   #keys: readonly string[] | undefined
+  #frameworkKeys: readonly string[] | undefined
   #keySet: ReadonlySet<string> | undefined
   readonly #missing = new Map<string, ReadonlySet<string>>()
 
@@ -78,21 +102,41 @@ export class SourceCatalog {
       this.#extra.set(locale, target)
     }
     this.#keys = undefined
+    this.#frameworkKeys = undefined
     this.#keySet = undefined
     this.#missing.clear()
   }
 
-  /** Every overridable key, sorted. */
+  /** Every overridable key, sorted (never a key the framework renders). */
   keys(): readonly string[] {
     if (this.#keys === undefined) {
       const all = new Set<string>()
-      for (const key of this.#messages().missingKeys(NO_LOCALE))
-        if (CATALOG_KEY.test(key)) all.add(key)
-      for (const key of this.#extra.get(this.#fallback)?.keys() ?? []) all.add(key)
+      const rendered = new Set<string>()
+      const candidates = [
+        ...this.#messages().missingKeys(NO_LOCALE),
+        ...(this.#extra.get(this.#fallback)?.keys() ?? []),
+      ]
+      for (const key of candidates) {
+        if (!CATALOG_KEY.test(key)) continue
+        if (isFrameworkRendered(key)) rendered.add(key)
+        else all.add(key)
+      }
       this.#keys = Object.freeze([...all].sort())
+      this.#frameworkKeys = Object.freeze([...rendered].sort())
       this.#keySet = new Set(this.#keys)
     }
     return this.#keys
+  }
+
+  /**
+   * The keys the framework renders itself, sorted: in the bundle from code only, never overridable.
+   *
+   * @example
+   * catalog.frameworkKeys() // ['errors.not_found.title', …, 'validation.required', …]
+   */
+  frameworkKeys(): readonly string[] {
+    this.keys()
+    return this.#frameworkKeys ?? []
   }
 
   /** Is `key` overridable (a key of the source locale)? */

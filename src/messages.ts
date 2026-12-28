@@ -7,13 +7,15 @@
  *   always wins over a package's), or with this package's own overrides.
  * - `translations.problem.<code>.title` / `.hint`: the problem titles and fixes (the same texts as
  *   {@link PROBLEMS}, under keys an app can translate).
+ * - `translations.issue.<code>`: the message of every validation issue code (the same texts as
+ *   {@link ISSUE_MESSAGES}, with `:name` written as the catalog placeholder `{name}`).
  *
  * The provider registers {@link TRANSLATIONS_MESSAGES_EN} with `app.addMessages(…)`.
  *
  * @module
  */
 import { defineMessages, type MessageCatalog } from '@strutvane/framework/core'
-import { PROBLEMS } from './errors.ts'
+import { ISSUE_MESSAGES, PROBLEMS } from './errors.ts'
 
 const SCREEN_TEXTS: Readonly<Record<string, string>> = {
   'translations.screen.title': 'Translations',
@@ -54,6 +56,12 @@ export const TRANSLATIONS_MESSAGES: Readonly<Record<string, string>> = Object.fr
     Object.entries(PROBLEMS).flatMap(([code, problem]) => [
       [`translations.problem.${code}.title`, problem.title],
       [`translations.problem.${code}.hint`, problem.hint],
+    ]),
+  ),
+  ...Object.fromEntries(
+    Object.entries(ISSUE_MESSAGES).map(([code, message]) => [
+      `translations.issue.${code}`,
+      message.replace(/:([a-z]+)/g, '{$1}'),
     ]),
   ),
 })

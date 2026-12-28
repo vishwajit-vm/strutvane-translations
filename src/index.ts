@@ -19,7 +19,7 @@
  * @module
  */
 export { escapeHtml } from '@strutvane/framework'
-export { allowed, PERMISSION_TIMEOUT_MS, scopeOf } from './access.ts'
+export { allowed, PERMISSION_TIMEOUT_MS, readableFields, scopeOf } from './access.ts'
 export {
   cacheKey,
   type Dictionary,
@@ -27,7 +27,11 @@ export {
   type OverrideScope,
   readDictionary,
 } from './cache.ts'
-export { SourceCatalog } from './catalog.ts'
+export {
+  FRAMEWORK_RENDERED_PREFIXES,
+  isFrameworkRendered,
+  SourceCatalog,
+} from './catalog.ts'
 export { type CommandOptions, MAX_FILE_BYTES, translationCommands } from './commands.ts'
 export {
   ContentTranslations,
@@ -38,6 +42,7 @@ export {
 export {
   ISSUE_MESSAGES,
   invalid,
+  isDatabaseFailure,
   issue,
   isTranslationsError,
   MAX_ISSUES,
@@ -58,7 +63,6 @@ export {
   TENANT_OVERRIDES_TABLE,
 } from './names.ts'
 export type { ModelClassLike } from './orm.ts'
-export { mayRecord } from './policy.ts'
 export {
   MAX_MATCH_LENGTH,
   MAX_SORT,
@@ -68,6 +72,16 @@ export {
   type TranslationMatch,
   whereTranslation,
 } from './query.ts'
+export {
+  assertNoHiddenFields,
+  type CatalogEntryLike,
+  type CatalogLike,
+  catalogOf,
+  hiddenFieldsOf,
+  type RecordSource,
+  type RecordSourceKind,
+  RecordSources,
+} from './records.ts'
 export { type LocaleOverrides, lookupLocales, type Origin, resolveTemplate } from './resolve.ts'
 export {
   MISSING_SCREEN_ID,

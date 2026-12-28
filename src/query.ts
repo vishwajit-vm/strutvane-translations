@@ -76,6 +76,9 @@ export function whereTranslation<TSelf>(
  * Sort loaded records by a (translated) field with the locale's collation, missing values last.
  * Pass records from `withTranslations` to sort by the translation.
  *
+ * @experimental In-memory and bounded (≤ {@link MAX_SORT} records), because the framework's query
+ * builder can't order by a related row yet (RFC §11 gap 6). It goes away, or becomes a database
+ * order, once it can: don't build paging on it.
  * @throws TranslationsError `translations_validation_failed` for more than {@link MAX_SORT} records
  * @example
  * sortByTranslation(await translations().withTranslations(posts, { locale: 'fr' }), 'title', { locale: 'fr' })

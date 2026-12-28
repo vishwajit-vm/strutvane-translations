@@ -19,7 +19,6 @@ import {
   DatabaseConnectionToken,
   defineConfig,
   type Policy,
-  PolicyRegistryToken,
   ServiceProvider,
 } from '@strutvane/framework'
 import {
@@ -62,6 +61,7 @@ import {
   sideTableMigrationSource,
 } from '../../src/install/stubs.ts'
 import { TranslationsServiceProvider } from '../../src/provider.ts'
+import type { CatalogEntryLike, CatalogLike } from '../../src/records.ts'
 import type { TranslationService } from '../../src/service.ts'
 import { translations } from '../../src/translations.ts'
 
@@ -256,6 +256,26 @@ function has(user: AuthUser | null, role: string): boolean {
   return user !== null && (user as Actor).roles.includes(role)
 }
 
+/**
+ * A model catalog like framework 0.6's: `posts` and `projects` with the policies the API serves
+ * them under; `only` limits it (a table left out answers `undefined`, as an admin-only one does).
+ */
+export function testCatalog(
+  entries: Readonly<Record<string, CatalogEntryLike>> = {
+    posts: { model: Post, policy: postPolicy as never },
+    projects: { model: Project, policy: openPolicy as never },
+  },
+): CatalogLike & { readonly asked: string[] } {
+  const asked: string[] = []
+  return {
+    asked,
+    async forTable(table) {
+      asked.push(table)
+      return Object.hasOwn(entries, table) ? entries[table] : undefined
+    },
+  }
+}
+
 /** Posts: admins see and change everything; owners see theirs and change them unless `readonly`. */
 export const postPolicy: Policy<Row> = {
   view(user, post) {
@@ -356,8 +376,14 @@ export interface TranslationsAppOptions {
   readonly runtimeRole?: boolean
   /** The permission provider; `null`: none bound. */
   readonly permissions?: RolePermissions | null
-  /** Register the app's `Post` and `Project` classes with the service (default `true`). */
+  /** Register the app's `Post` and `Project` classes with the service (default `false`). */
   readonly registerModels?: boolean
+  /**
+   * The framework's model catalog (framework 0.6+, RFC-0029 §6), which 0.5.8 doesn't have: `true`
+   * (default) answers `Post` / `Project` with their policies, `false` none (the 0.5.8 path), or
+   * a catalog of the test's own.
+   */
+  readonly catalog?: boolean | CatalogLike
   /** Extra providers (for example a cache manager). */
   readonly providers?: readonly (new () => ServiceProvider)[]
   /** Extra config files. */
@@ -447,7 +473,18 @@ export async function translationsApp(
               .map((table) => [table.name, table]),
           ),
   })
-  const registerModels = options.registerModels ?? true
+  const registerModels = options.registerModels ?? false
+  const catalog =
+    options.catalog === false
+      ? undefined
+      : options.catalog === undefined || options.catalog === true
+        ? testCatalog()
+        : options.catalog
+  class Provider extends TranslationsServiceProvider {
+    protected override modelCatalog(): CatalogLike | undefined {
+      return catalog
+    }
+  }
   class TestProvider extends ServiceProvider {
     override register(app: Application): void {
       for (const catalog of APP_MESSAGES) app.addMessages(catalog)
@@ -464,9 +501,6 @@ export async function translationsApp(
         },
         { name: 'test.tenant' },
       )
-      const registry = app.make(PolicyRegistryToken)
-      registry.register({ name: 'Post' }, postPolicy)
-      registry.register({ name: 'Project' }, openPolicy)
       if (registerModels)
         for (const model of [Post, Project])
           if (Object.hasOwn(translations().settings.models, model.table))
@@ -495,7 +529,7 @@ export async function translationsApp(
         ]),
       ),
     })
-    .withProviders([TranslationsServiceProvider, TestProvider, ...(options.providers ?? [])])
+    .withProviders([Provider, TestProvider, ...(options.providers ?? [])])
     .create()
   const logger = new MemoryLogger()
   const clock = new StepClock()

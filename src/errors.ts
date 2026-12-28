@@ -238,6 +238,59 @@ export function isUniqueViolation(error: unknown): boolean {
   )
 }
 
+/** Framework ORM errors that mean the database refused or failed a statement. */
+const DATABASE_ERROR_NAMES: ReadonlySet<string> = new Set([
+  'StatementCancelledError',
+  'QueryAbortedError',
+  'UniqueViolationError',
+  'ReferenceViolationError',
+  'ValueViolationError',
+])
+
+/** Socket and DNS failures a driver passes on when the server can't be reached. */
+const NETWORK_CODES: ReadonlySet<string> = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'PROTOCOL_CONNECTION_LOST',
+])
+
+/**
+ * Did the database or its driver fail (RFC §7.3: only these answer `503 translations_unavailable`;
+ * every other error goes to the framework's own `500`)? Counted:
+ *
+ * - a table the app's schema snapshot doesn't have (the migration was not run): the ORM's
+ *   `OrmUsageError` with code `unknown_table`;
+ * - the framework's statement errors (cancelled, aborted, constraint violations);
+ * - driver errors by code: a PostgreSQL SQLSTATE (five characters, `42P01`), SQLite
+ *   (`SQLITE_*`, `ERR_SQLITE_*`), MySQL (`ER_*`), and connection failures (`ECONNREFUSED`, …).
+ *
+ * A bug in this package or the app (a `TypeError`, an ORM usage error) is not a database failure:
+ * hiding it behind a 503 would make it look like an outage someone can wait out.
+ *
+ * @example
+ * if (isDatabaseFailure(error)) return problem('translations_unavailable')
+ */
+export function isDatabaseFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const code = (error as { readonly code?: unknown }).code
+  if (error.name === 'OrmUsageError') return code === 'unknown_table'
+  if (DATABASE_ERROR_NAMES.has(error.name)) return true
+  if (typeof code !== 'string') return false
+  return (
+    /^[0-9A-Z]{5}$/.test(code) ||
+    code.startsWith('SQLITE_') ||
+    code.startsWith('ERR_SQLITE') ||
+    code.startsWith('ER_') ||
+    NETWORK_CODES.has(code)
+  )
+}
+
 /**
  * An error's name for logs: never its message (a database message can quote data).
  *

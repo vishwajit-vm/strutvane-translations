@@ -53,16 +53,27 @@ export const MAX_FIELDS = 50
  * One translatable table, resolved.
  *
  * @example
- * const posts: TranslatableSettings = { table: 'posts', model: 'Post', fields: ['title'], sideTable: 'post_translations', foreignKey: 'post_id' }
+ * const posts: TranslatableSettings = { table: 'posts', model: 'Post', modelConfigured: false, fields: ['title'], sideTable: 'post_translations', foreignKey: 'post_id', plainRows: false }
  */
 export interface TranslatableSettings {
   readonly table: string
-  /** The policy (model class) name for the table's records. */
+  /**
+   * The app's model class name for the table (`models.<table>.model`, else the table's singular
+   * in PascalCase). Only checked against the framework's model catalog: a configured name the
+   * catalog disagrees with stops the table (RFC §5.2). Never used to find a policy.
+   */
   readonly model: string
+  /** Was {@link model} written in the config (so a disagreeing catalog is an error)? */
+  readonly modelConfigured: boolean
   readonly fields: readonly string[]
   readonly sideTable: string
   /** The side table's key to the record. */
   readonly foreignKey: string
+  /**
+   * Framework 0.5.8 only: load `{ table, id }` references with a plain class over the table when
+   * the app registered none (its global scopes and accessors don't apply). Off by default.
+   */
+  readonly plainRows: boolean
 }
 
 /**
@@ -74,7 +85,10 @@ export interface TranslatableSettings {
 export interface TranslationsSettings {
   /** Canonical locales that may be translated; always includes {@link fallbackLocale}. */
   readonly locales: readonly string[]
-  /** The source language. */
+  /**
+   * The source language. Must equal the framework's message fallback locale (the provider checks
+   * it at boot): the key list and every source string come from that locale's catalogs.
+   */
   readonly fallbackLocale: string
   readonly models: Readonly<Record<string, TranslatableSettings>>
   readonly path: string
@@ -109,7 +123,7 @@ const KNOWN_KEYS = [
   'routes',
   'screens',
 ] as const
-const MODEL_KEYS = ['fields', 'model', 'table', 'foreignKey'] as const
+const MODEL_KEYS = ['fields', 'model', 'table', 'foreignKey', 'plainRows'] as const
 const PERMISSION = /^[a-z][a-z0-9_-]{0,63}\.[a-z][a-z0-9_-]{0,63}$/
 const PREFIX = /^(?:\*|[A-Za-z][A-Za-z0-9_.-]{0,127})$/
 
@@ -191,17 +205,23 @@ function models(raw: unknown): Readonly<Record<string, TranslatableSettings>> {
       throw setting(`${where}.fields`, `a non-empty list of at most ${MAX_FIELDS} column names`)
     if (fields.includes('id')) throw setting(`${where}.fields`, 'columns other than id')
     const defaults = sideTableFor(table)
+    const configuredModel = optional(
+      value['model'],
+      `${where}.model`,
+      MODEL_NAME,
+      'a PascalCase name',
+    )
     const resolved: TranslatableSettings = Object.freeze({
       table,
-      model:
-        optional(value['model'], `${where}.model`, MODEL_NAME, 'a PascalCase name') ??
-        modelNameFor(table),
+      model: configuredModel ?? modelNameFor(table),
+      modelConfigured: configuredModel !== undefined,
       fields: Object.freeze([...new Set(fields as string[])]),
       sideTable:
         optional(value['table'], `${where}.table`, TABLE_NAME, 'a table name') ?? defaults.table,
       foreignKey:
         optional(value['foreignKey'], `${where}.foreignKey`, TABLE_NAME, 'a column name') ??
         defaults.foreignKey,
+      plainRows: bool(value['plainRows'], `${where}.plainRows`, false),
     })
     if (['id', 'locale', 'field', 'value'].includes(resolved.foreignKey))
       throw setting(`${where}.foreignKey`, 'a column other than id, locale, field and value')

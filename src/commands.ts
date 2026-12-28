@@ -3,8 +3,10 @@
  *
  * - `translations:table <table>` writes the side-table migration of a translatable table, the way
  *   `queue:table` writes the queue tables: it reads the app's schema snapshot for the parent's key
- *   type and takes tenancy from the override tables, never overwrites a file, and does nothing when
- *   a `create_<side>_table` migration already exists.
+ *   type and tenant column, never overwrites a file, and does nothing when a
+ *   `create_<side>_table` migration already exists. It refuses a side table that already exists
+ *   in the schema without that migration (an app table of the same name) and, for a configured
+ *   table, a listed field that is not a `string` or `text` column.
  * - `translations:import <file> [--tenant=] [--replace] [--dry-run]` and
  *   `translations:export --locale= [--tenant=] [--effective] [--out=]` read and write flat JSON
  *   files. Files must lie inside the app folder (no `..`, no symlink out of it), at most
@@ -88,6 +90,7 @@ function tableCommand(options: CommandOptions): AnyCommand {
           : { table: configured.sideTable, foreignKey: configured.foreignKey }
       const facts = await options.run(async () => ({
         parent: columnsOf(table),
+        side: columnsOf(side.table),
       }))
       if (facts.parent === undefined)
         throw usage(
@@ -100,6 +103,17 @@ function tableCommand(options: CommandOptions): AnyCommand {
           `${table} needs an id primary key (t.id() or t.uuid('id').primary()) to be translated.`,
           'translations:table',
         )
+      if (configured !== undefined) {
+        const wrong = configured.fields.find((field) => {
+          const kind = facts.parent?.get(field)?.kind
+          return kind !== 'string' && kind !== 'text'
+        })
+        if (wrong !== undefined)
+          throw usage(
+            `${table}.${wrong} is not a string or text column; only those can be translated. Remove it from models.${table}.fields in config/translations.ts.`,
+            'translations:table',
+          )
+      }
       // The side table follows its parent: tenant-scoped exactly when the parent has a tenant
       // column (then RLS and the composite foreign key apply), whatever the install decided.
       const tenantColumn = [...facts.parent.entries()].find(
@@ -113,6 +127,11 @@ function tableCommand(options: CommandOptions): AnyCommand {
         ctx.out.info(`database/migrations/${existing} exists; kept as it is.`)
         return { data: { written: false, file: existing } }
       }
+      if (facts.side !== undefined)
+        throw usage(
+          `The table ${side.table} already exists in the schema, and no create_${side.table}_table migration of this package made it. Set models.${table}.table to another name in config/translations.ts, or rename the app's table.`,
+          'translations:table',
+        )
       const file = `${stamp(options.now())}${suffix}`
       const source = sideTableMigrationSource({
         table,

@@ -4,8 +4,9 @@
  *
  * - UI strings ({@link StringTranslations}): `t`, `bundle`, `set`, `forget`, `overrides`,
  *   `missing`, `import`, `export`, `registerSource`;
- * - model content ({@link ContentTranslations}): `register`, `translationsOf`, `translate`,
- *   `withTranslations`, `setTranslations`, `forgetTranslations`.
+ * - model content ({@link ContentTranslations}): `translationsOf`, `translate`,
+ *   `withTranslations`, `setTranslations`, `forgetTranslations` (and, on framework 0.5.8 only,
+ *   the deprecated `register`).
  *
  * App code is trusted like the ORM: the service checks no permissions (the HTTP layer does), but
  * always runs in the caller's tenant scope and always validates values.
@@ -160,8 +161,14 @@ export class TranslationService {
   }
 
   /**
-   * Load records of a table through the app's own class, in a provider's `boot()`.
+   * Load `{ table, id }` references of a table through the app's own class (its global scopes and
+   * connection), in a provider's `boot()`. Framework 0.5.8 only.
    *
+   * @deprecated Framework 0.6's `ModelCatalogToken` replaces it (RFC-0029 §6.4): with the catalog
+   * bound, the framework's class for the table is used and registrations are ignored with a
+   * warning. Removed once the framework ships the catalog.
+   * @throws TranslationsError `translations_not_translatable` (an unlisted table),
+   *   `translations_invalid_config` (a class that hides a listed field)
    * @example
    * translations().register(Post)
    */

@@ -37,7 +37,6 @@ import {
   sideTableFor,
   tableSingular,
 } from '../src/names.ts'
-import { mayRecord } from '../src/policy.ts'
 import {
   MAX_MATCH_LENGTH,
   MAX_SORT,
@@ -128,10 +127,13 @@ describe('settings', () => {
     expect(settings.models['posts']).toEqual({
       table: 'posts',
       model: 'Post',
+      modelConfigured: false,
       fields: ['title', 'body'],
       sideTable: 'post_translations',
       foreignKey: 'post_id',
+      plainRows: false,
     })
+    expect(settings.models['deals']?.modelConfigured).toBe(true)
     expect(settings.models['deals']?.sideTable).toBe('deal_texts')
     expect(settings.permissions).toEqual({ view: 'translations.view', update: 'i18n.edit' })
     expect(settings.bundle).toEqual({ public: false, include: ['*'] })
@@ -752,54 +754,6 @@ describe('access', () => {
       )
       await vi.advanceTimersByTimeAsync(PERMISSION_TIMEOUT_MS + 1)
       expect(await pending).toBe(false)
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('record checks deny on any doubt', async () => {
-    const registry = (answer: () => Promise<unknown>) =>
-      ({ allows: answer }) as unknown as Parameters<typeof mayRecord>[0]
-    expect(
-      await mayRecord(
-        registry(async () => true),
-        'Post',
-        'view',
-        null,
-        {},
-      ),
-    ).toBe(true)
-    expect(
-      await mayRecord(
-        registry(async () => 'yes'),
-        'Post',
-        'view',
-        null,
-        {},
-      ),
-    ).toBe(false)
-    expect(
-      await mayRecord(
-        registry(async () => {
-          throw new Error('x')
-        }),
-        'Post',
-        'view',
-        null,
-        {},
-      ),
-    ).toBe(false)
-    vi.useFakeTimers()
-    try {
-      const hung = mayRecord(
-        registry(() => new Promise(() => undefined)),
-        'Post',
-        'update',
-        null,
-        {},
-      )
-      await vi.advanceTimersByTimeAsync(PERMISSION_TIMEOUT_MS + 1)
-      expect(await hung).toBe(false)
     } finally {
       vi.useRealTimers()
     }

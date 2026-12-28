@@ -3,8 +3,9 @@
  * the record's key, `locale`, `field`, `value`), the record's own column holding the source text.
  *
  * - **Records are loaded in the caller's tenant first** through the app's own class (the
- *   instance's class, or the one registered for a `{ table, id }` reference), so its global scopes
- *   and connection apply, and a record that can't be loaded is
+ *   instance's class; for a `{ table, id }` reference, the framework's model catalog on 0.6+, else
+ *   the class registered on 0.5.8, else a plain class only with `plainRows`: `src/records.ts`), so
+ *   its global scopes and connection apply, and a record that can't be loaded is
  *   `translations_not_found`. The side table is tenant-scoped in a tenancy app (ORM scope, RLS,
  *   composite foreign keys), so a translation can never be attached to another team's record.
  * - **Reads keep the caller's view:** `translate(post)` overlays the translated fields on
@@ -20,6 +21,7 @@ import { baseLanguage } from '@strutvane/framework/core'
 import { invalid, issue, isUniqueViolation, MAX_ISSUES, TranslationsError } from './errors.ts'
 import { RECORD_KEY, TABLE_NAME } from './names.ts'
 import { asRowModel, type ModelClassLike, type Row, type RowModel, rowModel } from './orm.ts'
+import type { RecordSources } from './records.ts'
 import { isPlainObject, type TranslatableSettings, type TranslationsSettings } from './settings.ts'
 import { canonicalOrUndefined, checkLocale, checkText } from './validate.ts'
 
@@ -48,33 +50,24 @@ export type TranslationMap = Readonly<Record<string, Readonly<Record<string, str
  */
 export class ContentTranslations {
   readonly #settings: TranslationsSettings
-  readonly #models = new Map<string, ModelClassLike>()
+  /** Where `{ table, id }` references are loaded from (`src/records.ts`). */
+  readonly sources: RecordSources
 
-  constructor(settings: TranslationsSettings) {
+  constructor(settings: TranslationsSettings, sources: RecordSources) {
     this.#settings = settings
+    this.sources = sources
   }
 
   /**
-   * Load records of `model.table` through the app's own class (its global scopes and connection).
+   * Load records of `model.table` through the app's own class (framework 0.5.8).
    *
-   * @throws TranslationsError `translations_not_translatable` for a table not in the config
+   * @deprecated Framework 0.6's `ModelCatalogToken` replaces it (RFC-0029 §6.4).
+   * @throws TranslationsError `translations_not_translatable`, `translations_invalid_config`
    * @example
    * content.register(Post)
    */
   register(model: ModelClassLike): void {
-    this.config(model.table)
-    this.#models.set(model.table, model)
-  }
-
-  /**
-   * Has the app registered its class for `table`? The HTTP model routes serve only registered
-   * tables, so the app's own global scopes always filter what they load.
-   *
-   * @example
-   * content.isRegistered('posts') // true after register(Post)
-   */
-  isRegistered(table: string): boolean {
-    return this.#models.has(table)
+    this.sources.register(model)
   }
 
   /**
@@ -88,21 +81,6 @@ export class ContentTranslations {
     const found = this.#settings.models[table]
     if (found === undefined) throw new TranslationsError('translations_not_translatable')
     return found
-  }
-
-  /**
-   * Load one record by table and URL key in the current tenant, or `undefined` for every reason
-   * (unlisted table, malformed key, missing, trashed or foreign record).
-   *
-   * @example
-   * await content.find('posts', '42')
-   */
-  async find(table: string, key: string): Promise<Row | undefined> {
-    if (!TABLE_NAME.test(table) || !Object.hasOwn(this.#settings.models, table)) return undefined
-    if (!RECORD_KEY.test(key)) return undefined
-    return this.#model(table)
-      .query()
-      .find(/^[0-9]+$/.test(key) ? Number(key) : key)
   }
 
   /**
@@ -214,9 +192,10 @@ export class ContentTranslations {
     record: RecordRef,
     locale: unknown,
     fields: unknown,
+    options: { readonly only?: ReadonlySet<string> } = {},
   ): Promise<TranslationMap> {
     const { config, id } = await this.#load(record)
-    const checked = this.checkFields(config, locale, fields)
+    const checked = this.checkFields(config, locale, fields, options.only)
     if ('issues' in checked) throw invalid(checked.issues)
     const side = this.#side(config)
     await side.transaction(async () => {
@@ -248,12 +227,17 @@ export class ContentTranslations {
   }
 
   /**
-   * Remove a record's translations in one locale, or in every locale. Returns how many rows went.
+   * Remove a record's translations in one locale, or in every locale (`only`: of those fields
+   * only). Returns how many rows went.
    *
    * @example
    * await content.forgetTranslations(post, 'fr')
    */
-  async forgetTranslations(record: RecordRef, locale?: string): Promise<number> {
+  async forgetTranslations(
+    record: RecordRef,
+    locale?: string,
+    options: { readonly only?: ReadonlySet<string> } = {},
+  ): Promise<number> {
     const { config, id } = await this.#load(record)
     let query = this.#side(config).query().where(config.foreignKey, id)
     if (locale !== undefined) {
@@ -261,13 +245,22 @@ export class ContentTranslations {
       if ('issues' in checked) throw invalid(checked.issues)
       query = query.where('locale', checked.value)
     }
+    // Only the fields the caller may read (the HTTP layer's field rules): never one it can't see.
+    const { only } = options
+    if (only !== undefined) {
+      const allowed = config.fields.filter((field) => only.has(field))
+      if (allowed.length === 0) return 0
+      query = query.whereIn('field', allowed)
+    }
     const rows = await query.limit(MAX_SIDE_ROWS).get()
     for (const row of rows) await row.delete()
     return rows.length
   }
 
   /**
-   * Check a `{ field: value | null }` change for a table and locale without storing it.
+   * Check a `{ field: value | null }` change for a table and locale without storing it. `only`
+   * narrows the writable fields further (the HTTP layer passes the caller's readable fields,
+   * `PermissionProvider.filterableFields`): any other field is `unknown_field`.
    *
    * @example
    * content.checkFields(config, 'fr', { title: 'Bonjour' })
@@ -276,6 +269,7 @@ export class ContentTranslations {
     config: TranslatableSettings,
     locale: unknown,
     fields: unknown,
+    only?: ReadonlySet<string>,
   ):
     | { readonly locale: string; readonly changes: ReadonlyMap<string, string | null> }
     | { readonly issues: readonly ValidationIssue[] } {
@@ -292,7 +286,7 @@ export class ContentTranslations {
       else
         for (const [index, [field, value]] of entries.entries()) {
           if (issues.length >= MAX_ISSUES) break
-          if (!config.fields.includes(field)) {
+          if (!config.fields.includes(field) || (only !== undefined && !only.has(field))) {
             // Named by position: a request's own text never comes back in a problem.
             issues.push(issue(['fields', index], 'unknown_field'))
             continue
@@ -319,15 +313,25 @@ export class ContentTranslations {
     if (typeof id !== 'number' && typeof id !== 'string')
       throw new TranslationsError('translations_not_found')
     if (!RECORD_KEY.test(String(id))) throw new TranslationsError('translations_not_found')
-    const model = ref.model === undefined ? this.#model(ref.table) : asRowModel(ref.model)
+    const model = await this.#modelFor(ref.table, ref.model, config)
     const row = await model.query().find(id)
     if (row === undefined) throw new TranslationsError('translations_not_found')
     return { config, id, row, view: ref.model === undefined ? row : record }
   }
 
-  #model(table: string): RowModel {
-    const registered = this.#models.get(table)
-    return registered === undefined ? rowModel(table) : asRowModel(registered)
+  /** The class a record is loaded with: the instance's own, else the table's source. */
+  async #modelFor(
+    table: string,
+    own: ModelClassLike | undefined,
+    config: TranslatableSettings,
+  ): Promise<RowModel> {
+    if (own !== undefined) {
+      this.sources.check(table, config.fields, own)
+      return asRowModel(own)
+    }
+    const source = await this.sources.source(table)
+    if (source === undefined) throw new TranslationsError('translations_not_translatable')
+    return source.model
   }
 
   #side(config: TranslatableSettings): RowModel {
