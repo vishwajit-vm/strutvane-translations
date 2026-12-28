@@ -127,11 +127,20 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
    * A request that carries a tenant while tenancy reads as off: refused and logged, never served
    * as the app scope (the tenant's admin would change text for every team).
    */
+  let warnedAt = Number.NEGATIVE_INFINITY
   const tenantWithoutTenancy = (ctx: HttpContext): Response | undefined => {
     if (options.tenancy() || ctx.tenant === undefined) return undefined
-    options.logger.warn('translations: a request has a tenant but tenancy reads as off; refused', {
-      hint: 'Turn tenancy on in config/tenancy.ts (enabled: true), or stop resolving a tenant.',
-    })
+    // At most one line a minute: the public bundle route would otherwise let anyone flood the log.
+    const now = performance.now()
+    if (now - warnedAt >= 60_000) {
+      warnedAt = now
+      options.logger.warn(
+        'translations: a request has a tenant but tenancy reads as off; refused',
+        {
+          hint: 'Turn tenancy on in config/tenancy.ts (enabled: true), or stop resolving a tenant.',
+        },
+      )
+    }
     return problem('translations_unavailable')
   }
 
@@ -182,14 +191,45 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
     )
       throw new TranslationsError('translations_not_found')
     const config = service.content.config(table)
-    const source = await service.content.sources.source(table)
+    const source = await sourceOrNothing(table)
     const may = source?.may
     if (source === undefined || may === undefined)
       throw new TranslationsError('translations_not_found')
-    const row = await source.model.query().find(/^[0-9]+$/.test(key) ? Number(key) : key)
+    const row = await findOrNothing(source, key)
     if (row === undefined || !(await may('view', actor, row)))
       throw new TranslationsError('translations_not_found')
     return { row, config, source }
+  }
+
+  /**
+   * The table's source, or `undefined` for a configuration error too: that was logged (with the
+   * table and the fix), and its text names columns and classes, so a caller only sees the 404.
+   */
+  const sourceOrNothing = async (table: string): Promise<RecordSource | undefined> => {
+    try {
+      return await service.content.sources.source(table)
+    } catch (error) {
+      if (!isTranslationsError(error) || error.code !== 'translations_invalid_config') throw error
+      options.logger.error('translations: a translatable table is misconfigured; refused', {
+        table,
+        detail: error.message,
+      })
+      return undefined
+    }
+  }
+
+  /**
+   * The record, or `undefined` when the key can't be one: a key of the wrong shape for the
+   * primary key (a uuid on an integer key) is a 404 like any missing record, never the framework's
+   * 422, which would tell which tables are served.
+   */
+  const findOrNothing = async (source: RecordSource, key: string): Promise<Row | undefined> => {
+    try {
+      return await source.model.query().find(/^[0-9]+$/.test(key) ? Number(key) : key)
+    } catch (error) {
+      if (errorName(error) === 'CastError') return undefined
+      throw error
+    }
   }
 
   /** Signed in, in a scope, the record visible and (for changes) updatable. */
@@ -213,7 +253,13 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
       const { row, config, source } = await visibleRecord(ctx, actor)
       if (ability === 'update' && !(await source.may?.('update', actor, row)))
         return problem('translations_forbidden')
-      const fields = await readableFields(options, actor, config.table, config.fields)
+      // Both read rules: the provider's field rules and the policy's (as the CRUD API applies).
+      const ruled = await readableFields(options, actor, config.table, config.fields)
+      const policy =
+        source.readable === undefined ? new Set<string>() : await source.readable(actor)
+      const fields = new Set(
+        [...ruled].filter((field) => policy === undefined || policy.has(field)),
+      )
       return work(row, config, fields)
     })
 
@@ -223,8 +269,12 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
     readable: ReadonlySet<string>,
   ): Promise<unknown> => {
     const fields = config.fields.filter((field) => readable.has(field))
+    // The model's own serialisation (hidden columns left out), as the CRUD API serves it.
+    const toJSON = (row as { readonly toJSON?: unknown }).toJSON
+    const served: Readonly<Record<string, unknown>> =
+      typeof toJSON === 'function' ? (toJSON.call(row) as Readonly<Record<string, unknown>>) : row
     const source: Record<string, unknown> = {}
-    for (const field of fields) source[field] = row[field] ?? null
+    for (const field of fields) source[field] = served[field] ?? null
     const translations: Record<string, Record<string, string>> = {}
     for (const [locale, values] of Object.entries(await service.content.translationsOf(row))) {
       const kept: Record<string, string> = {}

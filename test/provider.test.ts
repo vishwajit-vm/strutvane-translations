@@ -234,6 +234,17 @@ describe('translations:table', () => {
     ).rejects.toThrow(/posts.views is not a string or text column/)
   })
 
+  it('refuses a create_<side>_table migration it did not write', async () => {
+    const fx = await translationsApp({ hiddenTables: SIDE_TABLES })
+    const folder = join(fx.basePath, 'database', 'migrations')
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, '2025_01_01_000000_create_post_translations_table.ts'), '// mine\n')
+    const { out } = output()
+    await expect(
+      command(fx, 'translations:table').run({ args: { table: 'posts' }, flags: {}, out }),
+    ).rejects.toThrow(/this package did not write it/)
+  })
+
   it('follows the parent table’s tenancy, not the override tables', async () => {
     const fx = await translationsApp({
       tenancy: true,

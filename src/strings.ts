@@ -161,6 +161,7 @@ export interface StringOptions {
 export class StringTranslations {
   readonly #o: StringOptions
   #lastWarn = Number.NEGATIVE_INFINITY
+  #lastTenantWarn = Number.NEGATIVE_INFINITY
 
   constructor(options: StringOptions) {
     this.#o = options
@@ -602,9 +603,14 @@ export class StringTranslations {
     const tenant = currentTenant()
     if (this.#o.tenancy()) return tenant
     if (tenant !== undefined) {
-      this.#o.logger?.warn('translations: a tenant is active but tenancy reads as off; refused', {
-        hint: 'Turn tenancy on in config/tenancy.ts (enabled: true), or run the work outside a tenant.',
-      })
+      // At most once a minute, like the read warning: every page would otherwise log one.
+      const now = this.#o.now?.() ?? Date.now()
+      if (now - this.#lastTenantWarn >= WARN_EVERY_MS) {
+        this.#lastTenantWarn = now
+        this.#o.logger?.warn('translations: a tenant is active but tenancy reads as off; refused', {
+          hint: 'Turn tenancy on in config/tenancy.ts (enabled: true), or run the work outside a tenant.',
+        })
+      }
       throw new TranslationsError('translations_unavailable')
     }
     return undefined

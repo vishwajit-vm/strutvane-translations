@@ -181,6 +181,7 @@ export class TranslationsServiceProvider extends ServiceProvider {
     checkMessages(app.make(MessagesToken), settings.fallbackLocale)
     const tenancy = await readTenancy(app)
     this.#tenancy = tenancy
+    warnOnWildcardReach(app, settings, logger)
     const sources = this.#sources
     if (sources !== undefined) {
       sources.useCatalog(this.modelCatalog(app))
@@ -271,6 +272,40 @@ function cacheOf(
     })
     return {}
   }
+}
+
+/**
+ * Auth's role wildcards must not reach the admin permissions (an app-wide override changes text
+ * for every team). The installer adds `translations` to auth's `wildcardExclude`, but only when
+ * `config/auth.ts` exists then: installed before auth, or with a list it couldn't edit, the
+ * exclusion is missing. Checked on every boot from the `auth` config key (no import of auth),
+ * whatever the install order was.
+ */
+function warnOnWildcardReach(
+  app: Application,
+  settings: TranslationsSettings,
+  logger: Logger,
+): void {
+  const repository = app.configRepository
+  if (!repository.has('auth')) return
+  const auth: unknown = repository.get('auth')
+  const list: unknown =
+    typeof auth === 'object' && auth !== null
+      ? (auth as { readonly wildcardExclude?: unknown }).wildcardExclude
+      : undefined
+  if (!Array.isArray(list)) return
+  const resources = new Set(
+    Object.values(settings.permissions).map((permission) => permission.split('.')[0]),
+  )
+  const reached = [...resources].filter((resource) => !list.includes(resource))
+  if (reached.length > 0)
+    logger.warn(
+      'translations: auth role wildcards reach the translation permissions; any role with *.update can change app-wide text',
+      {
+        resources: reached,
+        hint: `Add ${reached.map((r) => `'${r}'`).join(', ')} to wildcardExclude in config/auth.ts and grant the permissions by exact name.`,
+      },
+    )
 }
 
 /** Is the store per process (memory) or per machine (file), so other servers keep old entries? */

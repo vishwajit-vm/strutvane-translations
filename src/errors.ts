@@ -283,7 +283,8 @@ export function isDatabaseFailure(error: unknown): boolean {
   if (DATABASE_ERROR_NAMES.has(error.name)) return true
   if (typeof code !== 'string') return false
   return (
-    /^[0-9A-Z]{5}$/.test(code) ||
+    // SQLSTATE: five characters with at least one digit (never a Node errno like EPERM or EBUSY).
+    (/^[0-9A-Z]{5}$/.test(code) && /[0-9]/.test(code)) ||
     code.startsWith('SQLITE_') ||
     code.startsWith('ERR_SQLITE') ||
     code.startsWith('ER_') ||

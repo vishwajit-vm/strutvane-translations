@@ -124,6 +124,14 @@ function tableCommand(options: CommandOptions): AnyCommand {
       const suffix = `_create_${side.table}_table.ts`
       const existing = (await readdir(folder)).find((file) => file.endsWith(suffix))
       if (existing !== undefined) {
+        // Only a migration this command wrote counts as done; an app's own (an earlier setup) is
+        // refused, so the package never adopts a table whose shape and tenancy it didn't check.
+        const text = await readFile(join(folder, existing), 'utf8')
+        if (!text.includes(`written by node strut translations:table ${table}.`))
+          throw usage(
+            `database/migrations/${existing} creates ${side.table}, but this package did not write it. Set models.${table}.table to another name in config/translations.ts, or remove that migration.`,
+            'translations:table',
+          )
         ctx.out.info(`database/migrations/${existing} exists; kept as it is.`)
         return { data: { written: false, file: existing } }
       }

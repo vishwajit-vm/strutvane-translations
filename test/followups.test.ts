@@ -161,8 +161,13 @@ describe('1. model routes only with the framework’s model catalog', () => {
     expect(await codeOf(t.as(undefined, (s) => s.translationsOf({ table: 'posts', id: 1 })))).toBe(
       'translations_invalid_config',
     )
+    // Over HTTP the caller sees the uniform 404; the error (naming the fix) is in the log only.
     const res = await t.json('GET', `${BASE}/models/posts/1`, { actor: actor('a', ['admin']) })
-    expect([res.status, res.body['code']]).toEqual([500, 'translations_invalid_config'])
+    expect([res.status, res.body['code']]).toEqual([404, 'translations_not_found'])
+    expect(JSON.stringify(res.body)).not.toContain('Article')
+    expect(t.logger.messages('error')).toContain(
+      'translations: a translatable table is misconfigured; refused',
+    )
     expect(t.logger.messages('error').filter((m) => m.includes('models.posts.model'))).toHaveLength(
       1,
     )
@@ -238,12 +243,22 @@ describe('2. field read rules', () => {
         'translations_invalid_config',
       )
     })
-    // The catalog's class.
-    const t = await translationsApp({
-      catalog: testCatalog({ posts: { model: Hiding, policy: postPolicy as never } }),
-    })
+    // The catalog's class: the boot fails.
+    const hiding = testCatalog({ posts: { model: Hiding, policy: postPolicy as never } })
+    await expect(translationsApp({ catalog: hiding })).rejects.toThrow(/which the model hides/)
+    // A catalog that answers only after boot: the first request is a 404, never the column name.
+    let ready = false
+    const late: CatalogLike = {
+      async forTable(table) {
+        if (!ready) throw Object.assign(new Error('not booted'), { code: 'not_booted' })
+        return hiding.forTable(table)
+      },
+    }
+    const t = await translationsApp({ catalog: late })
+    ready = true
     const res = await t.json('GET', `${BASE}/models/posts/1`, { actor: actor('a', ['admin']) })
-    expect([res.status, res.body['code']]).toEqual([500, 'translations_invalid_config'])
+    expect([res.status, res.body['code']]).toEqual([404, 'translations_not_found'])
+    expect(JSON.stringify(res.body)).not.toContain('body')
     // A plainRows table whose plain class hides a column fails the boot.
     await expect(
       translationsApp({
@@ -559,5 +574,112 @@ describe('10. the bundle’s default locale', () => {
     expect(await bundle('de, fr;q=0.5')).toBe('fr')
     // pt is not enabled here: this package's own match finds pt-BR.
     expect(await bundle('pt-BR')).toBe('pt-BR')
+  })
+})
+
+describe('security review regressions', () => {
+  it('applies the policy’s readableFields to model reads, writes and deletes; a throwing one allows none', async () => {
+    let rule: () => unknown = () => ['title']
+    const policy = {
+      ...(postPolicy as object),
+      before: (user: Actor | null) => (user?.roles.includes('super') === true ? true : undefined),
+      readableFields: () => rule(),
+    } as unknown as Policy<unknown>
+    const t = await translationsApp({ catalog: testCatalog({ posts: { model: Post, policy } }) })
+    const owner = actor('u1')
+    const id = await t.as(undefined, async (s) => {
+      const post = await Post.forceCreate({ title: 'Hello', body: 'Secret body', owner_id: 'u1' })
+      await s.setTranslations(post, 'fr', { title: 'Bonjour', body: 'Corps secret' })
+      return Number(post['id'])
+    })
+    const show = await t.json('GET', `${BASE}/models/posts/${id}`, { actor: owner })
+    expect(show.body['data']).toMatchObject({ fields: ['title'], source: { title: 'Hello' } })
+    expect(JSON.stringify(show.body)).not.toContain('ecret')
+    const put = await t.json('PUT', `${BASE}/models/posts/${id}/fr`, {
+      actor: owner,
+      body: { fields: { body: 'x' } },
+    })
+    expect(put.status).toBe(422)
+    await t.json('DELETE', `${BASE}/models/posts/${id}/fr`, { actor: owner })
+    expect(await t.as(undefined, (s) => s.translationsOf({ table: 'posts', id }))).toEqual({
+      fr: { body: 'Corps secret' },
+    })
+    for (const bad of [
+      () => {
+        throw new Error('rules down')
+      },
+      () => 'title',
+      () => [1],
+    ]) {
+      rule = bad
+      const refused = await t.json('GET', `${BASE}/models/posts/${id}`, { actor: owner })
+      expect(refused.body['data']).toMatchObject({ fields: [], source: {}, translations: {} })
+    }
+    // undefined: every field.
+    rule = () => undefined
+    const all = await t.json('GET', `${BASE}/models/posts/${id}`, { actor: owner })
+    expect((all.body['data'] as { fields: string[] }).fields).toEqual(['title', 'body'])
+    // before() answering true reads every field whatever readableFields says.
+    rule = () => []
+    const admin = await t.json('GET', `${BASE}/models/posts/${id}`, {
+      actor: actor('a', ['admin', 'super']),
+    })
+    expect((admin.body['data'] as { fields: string[] }).fields).toEqual(['title', 'body'])
+  })
+
+  it('answers the same 404 for a key of the wrong shape on either primary-key kind', async () => {
+    const t = await translationsApp()
+    const admin = actor('a', ['admin'])
+    for (const table of ['posts', 'projects'])
+      for (const key of ['1', '0b9e4f1c-6a6c-4c3e-9b52-3a1f0c2d4e5f']) {
+        const res = await t.json('GET', `${BASE}/models/${table}/${key}`, { actor: admin })
+        expect([res.status, res.body['code']], `${table}/${key}`).toEqual([
+          404,
+          'translations_not_found',
+        ])
+      }
+  })
+
+  it('refuses a catalog class whose metadata can not be read', async () => {
+    const Unreadable = Object.assign(Object.create(Post) as object, {
+      metadata: () => {
+        throw new Error('no snapshot')
+      },
+    })
+    const t = await translationsApp({
+      catalog: testCatalog({ posts: { model: Unreadable as never, policy: openPolicy as never } }),
+    })
+    const res = await t.json('GET', `${BASE}/models/posts/1`, { actor: actor('a', ['admin']) })
+    expect(res.status).toBe(404)
+    expect(t.logger.messages('warn').some((m) => m.includes('metadata can not be read'))).toBe(true)
+  })
+
+  it('does not treat a Node errno code as a database failure', () => {
+    for (const code of ['EPERM', 'EBUSY', 'EACCES'])
+      expect(isDatabaseFailure(Object.assign(new Error('x'), { code }))).toBe(false)
+  })
+
+  it('warns at boot when auth’s role wildcards reach the translation permissions', async () => {
+    const reached = await translationsApp({
+      config: { auth: { roles: {}, wildcardExclude: ['user'] } },
+    })
+    expect(
+      reached.logger.messages('warn').filter((m) => m.includes('role wildcards reach')),
+    ).toHaveLength(1)
+    const excluded = await translationsApp({
+      config: { auth: { roles: {}, wildcardExclude: ['user', 'translations'] } },
+    })
+    expect(excluded.logger.messages('warn').some((m) => m.includes('role wildcards reach'))).toBe(
+      false,
+    )
+  })
+
+  it('logs a tenant-while-tenancy-off refusal at most once a minute', async () => {
+    const t = await translationsApp({ tenancy: false })
+    const bound = actor('s2', ['translator'], TENANT_A)
+    for (let i = 0; i < 5; i += 1) await t.json('GET', `${BASE}/bundle?locale=fr`, { actor: bound })
+    expect(
+      t.logger.messages('warn').filter((m) => m.includes('tenancy reads as off')),
+    ).toHaveLength(1)
   })
 })

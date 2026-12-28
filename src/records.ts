@@ -74,7 +74,20 @@ export function catalogOf(app: Application): CatalogLike | undefined {
  * hiddenFieldsOf(User) // Set { 'password', … }
  */
 export function hiddenFieldsOf(model: object): ReadonlySet<string> {
+  return readHidden(model).hidden
+}
+
+/**
+ * The hidden fields, and whether the class's metadata could be read at all: a class whose
+ * `metadata()` throws (no schema snapshot yet) may hide columns nobody can see yet, so its pass
+ * is never cached and the HTTP routes refuse it.
+ */
+function readHidden(model: object): {
+  readonly hidden: ReadonlySet<string>
+  readonly known: boolean
+} {
   const out = new Set<string>()
+  let known = true
   const shape = model as {
     readonly metadata?: unknown
     readonly settings?: unknown
@@ -90,7 +103,8 @@ export function hiddenFieldsOf(model: object): ReadonlySet<string> {
         }
     }
   } catch {
-    // No metadata for this table (no schema snapshot yet): nothing hidden is known from it.
+    // No metadata for this table (no schema snapshot yet): what it hides is unknown.
+    known = false
   }
   try {
     if (typeof shape.settings === 'function') {
@@ -100,8 +114,37 @@ export function hiddenFieldsOf(model: object): ReadonlySet<string> {
     }
   } catch {
     // Invalid model options fail where the app uses the class; nothing more is known here.
+    known = false
   }
-  return out
+  return { hidden: out, known }
+}
+
+/**
+ * The fields `user` may read under `policy`, the framework's own field-level read rule (the CRUD
+ * API applies it to every record it serves): `undefined` for every field (`before()` answering
+ * `true`, no `readableFields`, or it answering `undefined`), else the listed names. A policy that
+ * throws, hangs or answers anything else allows no field (fail closed).
+ *
+ * @example
+ * await policyReadableFields(customerPolicy, member) // Set { 'id', 'name' }
+ */
+export async function policyReadableFields(
+  policy: Policy<unknown>,
+  user: AuthUser | null,
+): Promise<ReadonlySet<string> | undefined> {
+  try {
+    const answer = await withTimeout(async () => {
+      if (policy.before?.(user, 'view') === true) return undefined
+      if (typeof policy.readableFields !== 'function') return undefined
+      return policy.readableFields(user)
+    }, CHECK_TIMEOUT_MS)
+    if (answer === undefined) return undefined
+    if (Array.isArray(answer) && answer.every((field) => typeof field === 'string'))
+      return new Set(answer)
+    return new Set()
+  } catch {
+    return new Set()
+  }
 }
 
 /**
@@ -148,6 +191,11 @@ export interface RecordSource {
     user: AuthUser | null,
     record: object,
   ) => Promise<boolean>
+  /**
+   * The fields `user` may read under the catalog's policy (`Policy.readableFields`, as the CRUD
+   * API applies it); `undefined` means every field. Absent for sources without a policy.
+   */
+  readonly readable?: (user: AuthUser | null) => Promise<ReadonlySet<string> | undefined>
 }
 
 /** What {@link RecordSources} needs. */
@@ -232,12 +280,11 @@ export class RecordSources {
   async verifyConfiguredModels(): Promise<void> {
     if (this.#catalog === undefined) return
     for (const config of Object.values(this.#deps.models())) {
-      if (!config.modelConfigured) continue
       try {
         await this.source(config.table)
       } catch (error) {
         if (error instanceof TranslationsError) throw error
-        return
+        // Not answerable yet: checked again on first use.
       }
     }
   }
@@ -251,6 +298,8 @@ export class RecordSources {
     const seen = this.#checked.get(model)
     if (seen?.has(table) === true) return
     assertNoHiddenFields(table, fields, model)
+    // Metadata not readable yet: what the class hides is unknown, so check again next time.
+    if (!readHidden(model).known) return
     const set = seen ?? new Set<string>()
     set.add(table)
     this.#checked.set(model, set)
@@ -302,10 +351,20 @@ export class RecordSources {
       throw error
     }
     this.check(config.table, config.fields, entry.model)
+    if (!readHidden(entry.model).known) {
+      // The routes serve record data: a class whose hidden columns can't be read is refused.
+      this.#warnOnce(
+        `unknown-metadata:${config.table}`,
+        'translations: the model’s metadata can not be read; its table is refused',
+        { table: config.table },
+      )
+      return undefined
+    }
     const policy = entry.policy
     return {
       kind: 'catalog',
       model: entry.model as unknown as RowModel,
+      readable: (user) => policyReadableFields(policy, user),
       may: async (ability, user, record) => {
         try {
           const answer = await withTimeout(
