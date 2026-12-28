@@ -6,8 +6,12 @@
 - Implementation of RFC-0039 0.1: settings, validation, override store + cache, source catalog + resolution order, strings service (t, bundle, set, forget, list, detail, missing, import, export), model content (side tables, fallback, batches), `whereTranslation` / `sortByTranslation`, HTTP API, two screens, four commands, installer, provider.
 - Tests: units, fuzz (fast-check), service, models, http (attack-style), rls (PGlite runtime role), provider + commands, installer, type-level. SQLite and PGlite.
 
-## Half-done
-- Security review done; every finding fixed with a regression test (described neutrally in the PR). Gate 3x after the fixes, then the package PR.
+## Gate (coordinator re-run pending)
+- 2026-12-29, head 7156afa, lane c: `npm ci` then `npm run ci` 3x in a row green, 165 tests each; coverage 97.39 / 93.85 / 99.7 / 98.17 (statements / branches / functions / lines) *(agent-reported)*.
+- Security review done; every finding fixed with a regression test.
+
+## Next
+- Package PR held until RFC-0039 (hub#97) is accepted; GitHub CI on the PR.
 
 ## How to verify
 - `npm ci && npm run ci` (no Docker needed).
