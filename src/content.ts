@@ -1,0 +1,365 @@
+/**
+ * Translatable model content (RFC §3.2, §5.2): one side table per model (`post_translations`:
+ * the record's key, `locale`, `field`, `value`), the record's own column holding the source text.
+ *
+ * - **Records are loaded in the caller's tenant first** (through the app's registered class when
+ *   there is one, so its global scopes and connection apply), and a record that can't be loaded is
+ *   `translations_not_found`. The side table is tenant-scoped in a tenancy app (ORM scope, RLS,
+ *   composite foreign keys), so a translation can never be attached to another team's record.
+ * - **Reads fall back** along `L` → `base(L)` → the column (the column is the fallback locale).
+ * - **Writes are validated** (RFC §5.4: text rules, listed fields, enabled non-source locale) and
+ *   run in one transaction; a unique violation from a racing writer re-reads the winner's row.
+ *
+ * @module
+ */
+import type { ValidationIssue } from '@strutvane/framework/contracts'
+import { baseLanguage } from '@strutvane/framework/core'
+import { invalid, issue, isUniqueViolation, MAX_ISSUES, TranslationsError } from './errors.ts'
+import { RECORD_KEY, TABLE_NAME } from './names.ts'
+import { asRowModel, type ModelClassLike, type Row, type RowModel, rowModel } from './orm.ts'
+import { isPlainObject, type TranslatableSettings, type TranslationsSettings } from './settings.ts'
+import { canonicalOrUndefined, checkLocale, checkText } from './validate.ts'
+
+/** The most records {@link ContentTranslations.withTranslations} accepts in one call. */
+export const MAX_BATCH = 500
+
+/** The most side-table rows one read returns. */
+const MAX_SIDE_ROWS = 10_000
+
+/**
+ * A record: a model instance of a configured table, or a `{ table, id }` reference.
+ *
+ * @example
+ * const ref: RecordRef = { table: 'posts', id: 42 }
+ */
+export type RecordRef = object | { readonly table: string; readonly id: string | number }
+
+/** A record's translations: locale → field → value. */
+export type TranslationMap = Readonly<Record<string, Readonly<Record<string, string>>>>
+
+/**
+ * The content side of the service (see the module docs).
+ *
+ * @example
+ * await content.setTranslations(post, 'fr', { title: 'Bonjour' })
+ */
+export class ContentTranslations {
+  readonly #settings: TranslationsSettings
+  readonly #models = new Map<string, ModelClassLike>()
+
+  constructor(settings: TranslationsSettings) {
+    this.#settings = settings
+  }
+
+  /**
+   * Load records of `model.table` through the app's own class (its global scopes and connection).
+   *
+   * @throws TranslationsError `translations_not_translatable` for a table not in the config
+   * @example
+   * content.register(Post)
+   */
+  register(model: ModelClassLike): void {
+    this.config(model.table)
+    this.#models.set(model.table, model)
+  }
+
+  /**
+   * A translatable table's settings.
+   *
+   * @throws TranslationsError `translations_not_translatable`
+   */
+  config(table: string): TranslatableSettings {
+    if (!TABLE_NAME.test(table) || !Object.hasOwn(this.#settings.models, table))
+      throw new TranslationsError('translations_not_translatable')
+    const found = this.#settings.models[table]
+    if (found === undefined) throw new TranslationsError('translations_not_translatable')
+    return found
+  }
+
+  /**
+   * Load one record by table and URL key in the current tenant, or `undefined` for every reason
+   * (unlisted table, malformed key, missing, trashed or foreign record).
+   *
+   * @example
+   * await content.find('posts', '42')
+   */
+  async find(table: string, key: string): Promise<Row | undefined> {
+    if (!TABLE_NAME.test(table) || !Object.hasOwn(this.#settings.models, table)) return undefined
+    if (!RECORD_KEY.test(key)) return undefined
+    return this.#model(table)
+      .query()
+      .find(/^[0-9]+$/.test(key) ? Number(key) : key)
+  }
+
+  /**
+   * A record's translations, every locale.
+   *
+   * @example
+   * await content.translationsOf(post) // { fr: { title: 'Bonjour' } }
+   */
+  async translationsOf(record: RecordRef): Promise<TranslationMap> {
+    const { config, id } = await this.#load(record)
+    const rows = await this.#side(config)
+      .query()
+      .where(config.foreignKey, id)
+      .limit(MAX_SIDE_ROWS)
+      .get()
+    const out = Object.create(null) as Record<string, Record<string, string>>
+    for (const row of rows) {
+      const locale = String(row['locale'])
+      const field = String(row['field'])
+      if (!config.fields.includes(field)) continue
+      const target = out[locale] ?? (Object.create(null) as Record<string, string>)
+      target[field] = String(row['value'])
+      out[locale] = target
+    }
+    return out
+  }
+
+  /**
+   * The record's columns as a plain object, each translatable field resolved for `locale`.
+   *
+   * @example
+   * await content.translate(post, { locale: 'fr-CA' }) // { id: 1, title: 'Bonjour', … }
+   */
+  async translate(
+    record: RecordRef,
+    options: { readonly locale?: string } = {},
+  ): Promise<Record<string, unknown>> {
+    const [first] = await this.withTranslations([record], options)
+    if (first === undefined) throw new TranslationsError('translations_not_found')
+    return first
+  }
+
+  /**
+   * {@link translate} for a list, with one side-table query per table.
+   *
+   * @throws TranslationsError `translations_validation_failed` for more than {@link MAX_BATCH} records
+   * @example
+   * await content.withTranslations(posts, { locale: 'fr' })
+   */
+  async withTranslations(
+    records: readonly RecordRef[],
+    options: { readonly locale?: string } = {},
+  ): Promise<Record<string, unknown>[]> {
+    if (records.length > MAX_BATCH)
+      throw invalid([issue(['records'], 'too_many', { max: MAX_BATCH })])
+    const locale = this.#readLocale(options.locale)
+    const chain = [...new Set([locale, baseLanguage(locale)])].filter(
+      (l) => l !== this.#settings.fallbackLocale,
+    )
+    const loaded = await Promise.all(records.map((record) => this.#load(record)))
+    const byTable = new Map<string, Map<string, Map<string, Map<string, string>>>>()
+    for (const [table, items] of groupBy(loaded, (item) => item.config.table)) {
+      const config = this.config(table)
+      const values = new Map<string, Map<string, Map<string, string>>>()
+      byTable.set(table, values)
+      if (chain.length === 0) continue
+      const rows = await this.#side(config)
+        .query()
+        .whereIn(config.foreignKey, [...new Set(items.map((item) => item.id))])
+        .whereIn('locale', chain)
+        .limit(MAX_SIDE_ROWS)
+        .get()
+      for (const row of rows) {
+        const id = String(row[config.foreignKey])
+        const perRecord = values.get(id) ?? new Map<string, Map<string, string>>()
+        const perField = perRecord.get(String(row['field'])) ?? new Map<string, string>()
+        perField.set(String(row['locale']), String(row['value']))
+        perRecord.set(String(row['field']), perField)
+        values.set(id, perRecord)
+      }
+    }
+    return loaded.map(({ config, id, row }) => {
+      const out = columnsOf(row)
+      const perRecord = byTable.get(config.table)?.get(String(id))
+      for (const field of config.fields) {
+        const perField = perRecord?.get(field)
+        const hit = chain.map((l) => perField?.get(l)).find((value) => value !== undefined)
+        if (hit !== undefined) out[field] = hit
+      }
+      return out
+    })
+  }
+
+  /**
+   * Set translations of a record in one locale: a string per field, `null` removes it.
+   *
+   * @throws TranslationsError `translations_validation_failed`, `translations_not_found`
+   * @example
+   * await content.setTranslations(post, 'fr', { title: 'Bonjour', summary: null })
+   */
+  async setTranslations(
+    record: RecordRef,
+    locale: unknown,
+    fields: unknown,
+  ): Promise<TranslationMap> {
+    const { config, id } = await this.#load(record)
+    const checked = this.checkFields(config, locale, fields)
+    if ('issues' in checked) throw invalid(checked.issues)
+    const side = this.#side(config)
+    await side.transaction(async () => {
+      for (const [field, value] of checked.changes) {
+        const existing = await matchRow(side, config, id, checked.locale, field)
+        if (value === null) {
+          if (existing !== undefined) await existing.delete()
+          continue
+        }
+        if (existing !== undefined) {
+          Object.assign(existing, { value })
+          await existing.save()
+          continue
+        }
+        try {
+          await side.transaction(() =>
+            side.forceCreate({ [config.foreignKey]: id, locale: checked.locale, field, value }),
+          )
+        } catch (error) {
+          if (!isUniqueViolation(error)) throw error
+          const winner = await matchRow(side, config, id, checked.locale, field)
+          if (winner === undefined) throw error
+          Object.assign(winner, { value })
+          await winner.save()
+        }
+      }
+    })
+    return this.translationsOf({ table: config.table, id })
+  }
+
+  /**
+   * Remove a record's translations in one locale, or in every locale. Returns how many rows went.
+   *
+   * @example
+   * await content.forgetTranslations(post, 'fr')
+   */
+  async forgetTranslations(record: RecordRef, locale?: string): Promise<number> {
+    const { config, id } = await this.#load(record)
+    let query = this.#side(config).query().where(config.foreignKey, id)
+    if (locale !== undefined) {
+      const checked = checkLocale(locale, ['locale'], { ...this.#settings, refuseSource: true })
+      if ('issues' in checked) throw invalid(checked.issues)
+      query = query.where('locale', checked.value)
+    }
+    const rows = await query.limit(MAX_SIDE_ROWS).get()
+    for (const row of rows) await row.delete()
+    return rows.length
+  }
+
+  /**
+   * Check a `{ field: value | null }` change for a table and locale without storing it.
+   *
+   * @example
+   * content.checkFields(config, 'fr', { title: 'Bonjour' })
+   */
+  checkFields(
+    config: TranslatableSettings,
+    locale: unknown,
+    fields: unknown,
+  ):
+    | { readonly locale: string; readonly changes: ReadonlyMap<string, string | null> }
+    | { readonly issues: readonly ValidationIssue[] } {
+    const issues: ValidationIssue[] = []
+    const checkedLocale = checkLocale(locale, ['locale'], { ...this.#settings, refuseSource: true })
+    if ('issues' in checkedLocale) issues.push(...checkedLocale.issues)
+    const changes = new Map<string, string | null>()
+    if (!isPlainObject(fields)) issues.push(issue(['fields'], 'invalid_type', {}, 'fields'))
+    else {
+      const entries = Object.entries(fields)
+      if (entries.length === 0) issues.push(issue(['fields'], 'nothing_to_change'))
+      if (entries.length > config.fields.length)
+        issues.push(issue(['fields'], 'too_many', { max: config.fields.length }))
+      else
+        for (const [field, value] of entries) {
+          if (issues.length >= MAX_ISSUES) break
+          const path = ['fields', field]
+          if (!config.fields.includes(field)) {
+            issues.push(issue(path, 'unknown_field'))
+            continue
+          }
+          if (value === null) {
+            changes.set(field, null)
+            continue
+          }
+          const text = checkText(value, path, this.#settings.maxFieldLength, field)
+          if ('issues' in text) issues.push(...text.issues)
+          else changes.set(field, text.value)
+        }
+    }
+    if (issues.length > 0 || 'issues' in checkedLocale) return { issues }
+    return { locale: checkedLocale.value, changes }
+  }
+
+  /** Resolve a record reference to its row, table settings and key, in the current tenant. */
+  async #load(record: RecordRef): Promise<{
+    readonly config: TranslatableSettings
+    readonly id: string | number
+    readonly row: Row
+  }> {
+    const { table, id } = refOf(record)
+    const config = this.config(table)
+    if (typeof id !== 'number' && typeof id !== 'string')
+      throw new TranslationsError('translations_not_found')
+    if (!RECORD_KEY.test(String(id))) throw new TranslationsError('translations_not_found')
+    const row = await this.#model(table).query().find(id)
+    if (row === undefined) throw new TranslationsError('translations_not_found')
+    return { config, id, row }
+  }
+
+  #model(table: string): RowModel {
+    const registered = this.#models.get(table)
+    return registered === undefined ? rowModel(table) : asRowModel(registered)
+  }
+
+  #side(config: TranslatableSettings): RowModel {
+    return rowModel(config.sideTable)
+  }
+
+  #readLocale(locale: string | undefined): string {
+    const canonical = locale === undefined ? undefined : canonicalOrUndefined(locale)
+    return canonical ?? this.#settings.fallbackLocale
+  }
+}
+
+function refOf(record: RecordRef): { readonly table: string; readonly id: unknown } {
+  const own = record as { readonly table?: unknown; readonly id?: unknown }
+  if (typeof own.table === 'string') return { table: own.table, id: own.id }
+  const table = (record.constructor as { readonly table?: unknown } | undefined)?.table
+  if (typeof table !== 'string') throw new TranslationsError('translations_not_translatable')
+  return { table, id: own.id }
+}
+
+function matchRow(
+  side: RowModel,
+  config: TranslatableSettings,
+  id: string | number,
+  locale: string,
+  field: string,
+): Promise<Row | undefined> {
+  return side
+    .query()
+    .where(config.foreignKey, id)
+    .where('locale', locale)
+    .where('field', field)
+    .first()
+}
+
+/** A record's columns as a fresh plain object (`toJSON()` when the model has one). */
+function columnsOf(row: Row): Record<string, unknown> {
+  const json = (row as { readonly toJSON?: unknown }).toJSON
+  const source: unknown = typeof json === 'function' ? json.call(row) : row
+  const out: Record<string, unknown> = {}
+  if (typeof source === 'object' && source !== null)
+    for (const [key, value] of Object.entries(source)) if (key !== '__proto__') out[key] = value
+  return out
+}
+
+function groupBy<T>(items: readonly T[], key: (item: T) => string): Map<string, T[]> {
+  const out = new Map<string, T[]>()
+  for (const item of items) {
+    const name = key(item)
+    const list = out.get(name) ?? []
+    list.push(item)
+    out.set(name, list)
+  }
+  return out
+}
