@@ -188,7 +188,11 @@ export class RolePermissions implements PermissionProvider {
     const allowed =
       (action === 'translations.view' &&
         (roles.includes('viewer') || roles.includes('translator'))) ||
-      (action === 'translations.update' && roles.includes('translator'))
+      (action === 'translations.update' && roles.includes('translator')) ||
+      // A per-locale grant: French only.
+      (roles.includes('fr-translator') &&
+        (action === 'translations.view' ||
+          (action === 'translations.update' && context?.['locale'] === 'fr')))
     return { allowed, reason: allowed ? 'allow:test' : 'default-deny' }
   }
   async filterFor(): Promise<never> {
@@ -346,12 +350,14 @@ export interface TranslationsAppOptions {
   readonly settings?: Readonly<Record<string, unknown>> | null
   /** Skip creating the tables. */
   readonly tables?: boolean
+  /** Tables left out of the schema snapshot (the database still has them). */
+  readonly hiddenTables?: readonly string[]
   /** Run as a non-owner role after migrating (PostgreSQL: row-level security applies). */
   readonly runtimeRole?: boolean
   /** The permission provider; `null`: none bound. */
   readonly permissions?: RolePermissions | null
-  /** Register the app's `Post` class with the service (its global scopes apply). */
-  readonly registerPost?: boolean
+  /** Register the app's `Post` and `Project` classes with the service (default `true`). */
+  readonly registerModels?: boolean
   /** Extra providers (for example a cache manager). */
   readonly providers?: readonly (new () => ServiceProvider)[]
   /** Extra config files. */
@@ -435,9 +441,13 @@ export async function translationsApp(
     tables:
       options.tables === false
         ? {}
-        : Object.fromEntries(replay.state.tables.map((table) => [table.name, table])),
+        : Object.fromEntries(
+            replay.state.tables
+              .filter((table) => !(options.hiddenTables ?? []).includes(table.name))
+              .map((table) => [table.name, table]),
+          ),
   })
-  const registerPost = options.registerPost ?? false
+  const registerModels = options.registerModels ?? true
   class TestProvider extends ServiceProvider {
     override register(app: Application): void {
       for (const catalog of APP_MESSAGES) app.addMessages(catalog)
@@ -457,7 +467,10 @@ export async function translationsApp(
       const registry = app.make(PolicyRegistryToken)
       registry.register({ name: 'Post' }, postPolicy)
       registry.register({ name: 'Project' }, openPolicy)
-      if (registerPost) translations().register(Post)
+      if (registerModels)
+        for (const model of [Post, Project])
+          if (Object.hasOwn(translations().settings.models, model.table))
+            translations().register(model)
     }
   }
   const settings = options.settings === undefined ? DEFAULT_SETTINGS : options.settings

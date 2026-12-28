@@ -2,10 +2,13 @@
  * Translatable model content (RFC §3.2, §5.2): one side table per model (`post_translations`:
  * the record's key, `locale`, `field`, `value`), the record's own column holding the source text.
  *
- * - **Records are loaded in the caller's tenant first** (through the app's registered class when
- *   there is one, so its global scopes and connection apply), and a record that can't be loaded is
+ * - **Records are loaded in the caller's tenant first** through the app's own class (the
+ *   instance's class, or the one registered for a `{ table, id }` reference), so its global scopes
+ *   and connection apply, and a record that can't be loaded is
  *   `translations_not_found`. The side table is tenant-scoped in a tenancy app (ORM scope, RLS,
  *   composite foreign keys), so a translation can never be attached to another team's record.
+ * - **Reads keep the caller's view:** `translate(post)` overlays the translated fields on
+ *   `post.toJSON()`, so the class's `hidden` columns and the caller's `setVisible()` still apply.
  * - **Reads fall back** along `L` → `base(L)` → the column (the column is the fallback locale).
  * - **Writes are validated** (RFC §5.4: text rules, listed fields, enabled non-source locale) and
  *   run in one transaction; a unique violation from a racing writer re-reads the winner's row.
@@ -61,6 +64,17 @@ export class ContentTranslations {
   register(model: ModelClassLike): void {
     this.config(model.table)
     this.#models.set(model.table, model)
+  }
+
+  /**
+   * Has the app registered its class for `table`? The HTTP model routes serve only registered
+   * tables, so the app's own global scopes always filter what they load.
+   *
+   * @example
+   * content.isRegistered('posts') // true after register(Post)
+   */
+  isRegistered(table: string): boolean {
+    return this.#models.has(table)
   }
 
   /**
@@ -148,7 +162,14 @@ export class ContentTranslations {
     const chain = [...new Set([locale, baseLanguage(locale)])].filter(
       (l) => l !== this.#settings.fallbackLocale,
     )
-    const loaded = await Promise.all(records.map((record) => this.#load(record)))
+    const loaded: Loaded[] = []
+    // A few loads at a time: a 500-record batch must not take the whole connection pool.
+    for (let start = 0; start < records.length; start += LOAD_CONCURRENCY)
+      loaded.push(
+        ...(await Promise.all(
+          records.slice(start, start + LOAD_CONCURRENCY).map((record) => this.#load(record)),
+        )),
+      )
     const byTable = new Map<string, Map<string, Map<string, Map<string, string>>>>()
     for (const [table, items] of groupBy(loaded, (item) => item.config.table)) {
       const config = this.config(table)
@@ -170,8 +191,8 @@ export class ContentTranslations {
         values.set(id, perRecord)
       }
     }
-    return loaded.map(({ config, id, row }) => {
-      const out = columnsOf(row)
+    return loaded.map(({ config, id, view }) => {
+      const out = columnsOf(view)
       const perRecord = byTable.get(config.table)?.get(String(id))
       for (const field of config.fields) {
         const perField = perRecord?.get(field)
@@ -269,13 +290,14 @@ export class ContentTranslations {
       if (entries.length > config.fields.length)
         issues.push(issue(['fields'], 'too_many', { max: config.fields.length }))
       else
-        for (const [field, value] of entries) {
+        for (const [index, [field, value]] of entries.entries()) {
           if (issues.length >= MAX_ISSUES) break
-          const path = ['fields', field]
           if (!config.fields.includes(field)) {
-            issues.push(issue(path, 'unknown_field'))
+            // Named by position: a request's own text never comes back in a problem.
+            issues.push(issue(['fields', index], 'unknown_field'))
             continue
           }
+          const path = ['fields', field]
           if (value === null) {
             changes.set(field, null)
             continue
@@ -290,19 +312,17 @@ export class ContentTranslations {
   }
 
   /** Resolve a record reference to its row, table settings and key, in the current tenant. */
-  async #load(record: RecordRef): Promise<{
-    readonly config: TranslatableSettings
-    readonly id: string | number
-    readonly row: Row
-  }> {
-    const { table, id } = refOf(record)
-    const config = this.config(table)
+  async #load(record: RecordRef): Promise<Loaded> {
+    const ref = refOf(record)
+    const config = this.config(ref.table)
+    const { id } = ref
     if (typeof id !== 'number' && typeof id !== 'string')
       throw new TranslationsError('translations_not_found')
     if (!RECORD_KEY.test(String(id))) throw new TranslationsError('translations_not_found')
-    const row = await this.#model(table).query().find(id)
+    const model = ref.model === undefined ? this.#model(ref.table) : asRowModel(ref.model)
+    const row = await model.query().find(id)
     if (row === undefined) throw new TranslationsError('translations_not_found')
-    return { config, id, row }
+    return { config, id, row, view: ref.model === undefined ? row : record }
   }
 
   #model(table: string): RowModel {
@@ -320,12 +340,36 @@ export class ContentTranslations {
   }
 }
 
-function refOf(record: RecordRef): { readonly table: string; readonly id: unknown } {
+/** How many records {@link ContentTranslations.withTranslations} loads at once. */
+const LOAD_CONCURRENCY = 10
+
+interface Loaded {
+  readonly config: TranslatableSettings
+  readonly id: string | number
+  readonly row: Row
+  /** What the caller sees: their own instance, or the reloaded row for a `{ table, id }`. */
+  readonly view: object
+}
+
+/**
+ * A record reference: a plain `{ table, id }` object, or a model instance (its class's `table`).
+ * Only a plain object is read as a reference, so a row with a column named `table` can never
+ * point the call at another model.
+ */
+function refOf(record: RecordRef): {
+  readonly table: string
+  readonly id: unknown
+  readonly model?: ModelClassLike
+} {
   const own = record as { readonly table?: unknown; readonly id?: unknown }
-  if (typeof own.table === 'string') return { table: own.table, id: own.id }
-  const table = (record.constructor as { readonly table?: unknown } | undefined)?.table
-  if (typeof table !== 'string') throw new TranslationsError('translations_not_translatable')
-  return { table, id: own.id }
+  if (isPlainObject(record)) {
+    if (typeof own.table !== 'string') throw new TranslationsError('translations_not_translatable')
+    return { table: own.table, id: own.id }
+  }
+  const model = record.constructor as Partial<ModelClassLike> & { readonly query?: unknown }
+  if (typeof model.table !== 'string' || typeof model.query !== 'function')
+    throw new TranslationsError('translations_not_translatable')
+  return { table: model.table, id: own.id, model: model as ModelClassLike }
 }
 
 function matchRow(
@@ -344,7 +388,7 @@ function matchRow(
 }
 
 /** A record's columns as a fresh plain object (`toJSON()` when the model has one). */
-function columnsOf(row: Row): Record<string, unknown> {
+function columnsOf(row: object): Record<string, unknown> {
   const json = (row as { readonly toJSON?: unknown }).toJSON
   const source: unknown = typeof json === 'function' ? json.call(row) : row
   const out: Record<string, unknown> = {}

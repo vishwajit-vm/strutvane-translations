@@ -167,12 +167,36 @@ describe.each(['sqlite', 'pglite'] as const)('model content on %s', (engine) => 
   })
 
   it('a registered class applies the app’s global scopes', async () => {
-    const t = await translationsApp({ engine, registerPost: true })
+    const t = await translationsApp({ engine })
     await t.as(undefined, async (s) => {
       const archived = await Post.forceCreate({ title: 'archived', owner_id: '1' })
       expect(await codeOf(s.translationsOf({ table: 'posts', id: Number(archived['id']) }))).toBe(
         'translations_not_found',
       )
+    })
+  })
+
+  it('loads an instance through its own class and keeps the caller’s view of it', async () => {
+    const t = await translationsApp({ engine, registerModels: false })
+    await t.as(undefined, async (s) => {
+      const archived = await Post.forceCreate({ title: 'archived', owner_id: '1' })
+      expect(await codeOf(s.translationsOf(archived))).toBe('translations_not_found')
+      const post = await Post.forceCreate({ title: 'Hello', owner_id: '1' })
+      await s.setTranslations(post, 'fr', { title: 'Bonjour' })
+      const id = post['id']
+      Object.defineProperty(post, 'toJSON', { value: () => ({ id, title: 'Hello' }) })
+      expect(await s.translate(post, { locale: 'fr' })).toEqual({ id, title: 'Bonjour' })
+      // A column named `table` never redirects the call to another model.
+      Object.defineProperty(post, 'table', { value: 'projects' })
+      await s.setTranslations(post, 'de', { title: 'Hallo' })
+      expect(await s.translationsOf({ table: 'posts', id: Number(id) })).toEqual({
+        fr: { title: 'Bonjour' },
+        de: { title: 'Hallo' },
+      })
+      expect(await codeOf(s.translationsOf({ id: 1 } as never))).toBe(
+        'translations_not_translatable',
+      )
+      expect(await codeOf(s.translationsOf(new Date()))).toBe('translations_not_translatable')
     })
   })
 

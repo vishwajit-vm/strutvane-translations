@@ -16,7 +16,14 @@ import { TranslationsError } from '../src/errors.ts'
 import { TranslationService } from '../src/service.ts'
 import { TranslationServiceToken } from '../src/tokens.ts'
 import { translations } from '../src/translations.ts'
-import { actor, TENANT_A, type TranslationsApp, tempDir, translationsApp } from './helpers/app.ts'
+import {
+  actor,
+  TENANT_A,
+  TENANT_B,
+  type TranslationsApp,
+  tempDir,
+  translationsApp,
+} from './helpers/app.ts'
 
 type Out = {
   lines: string[]
@@ -146,6 +153,22 @@ describe('provider', () => {
     )
   })
 
+  it('an app-wide write reaches tenant requests at once (the real cache repository)', async () => {
+    const fx = await translationsApp({ tenancy: true })
+    const read = (tenant: string | undefined) =>
+      fx.as(tenant, (s) => s.t('nav.settings', {}, { locale: 'fr' }))
+    await fx.as(undefined, (s) => s.set('fr', 'nav.settings', 'Ancien'))
+    expect(await read(TENANT_A)).toBe('Ancien')
+    expect(await read(undefined)).toBe('Ancien')
+    await fx.as(undefined, (s) => s.set('fr', 'nav.settings', 'Nouveau'))
+    expect(await read(TENANT_A)).toBe('Nouveau')
+    await fx.as(undefined, (s) => s.forget('fr', 'nav.settings'))
+    expect(await read(TENANT_A)).toBe('Settings')
+    await fx.as(TENANT_A, (s) => s.set('fr', 'nav.settings', 'Équipe A'))
+    expect(await read(TENANT_A)).toBe('Équipe A')
+    expect(await read(TENANT_B)).toBe('Settings')
+  })
+
   it('reads the database with the cache off, and warns for an unknown cache store', async () => {
     const off = await translationsApp({ settings: { cacheTtl: 0, locales: ['en', 'fr'] } })
     await off.as(undefined, (s) => s.set('fr', 'nav.settings', 'Réglages'))
@@ -189,6 +212,30 @@ describe('translations:table', () => {
     expect(readFileSync(join(folder, uuid.data.file), 'utf8')).toContain(
       "t.foreignUuid('project_id')",
     )
+  })
+
+  it('follows the parent table’s tenancy, not the override tables', async () => {
+    const fx = await translationsApp({
+      tenancy: true,
+      hiddenTables: ['tenant_translation_overrides'],
+    })
+    const { out } = output()
+    const result = (await command(fx, 'translations:table').run({
+      args: { table: 'posts' },
+      flags: {},
+      out,
+    })) as { data: { file: string } }
+    const folder = join(fx.basePath, 'database', 'migrations')
+    expect(readFileSync(join(folder, result.data.file), 'utf8')).toContain('t.tenant()')
+    const plain = await translationsApp()
+    const global = (await command(plain, 'translations:table').run({
+      args: { table: 'posts' },
+      flags: {},
+      out,
+    })) as { data: { file: string } }
+    expect(
+      readFileSync(join(plain.basePath, 'database', 'migrations', global.data.file), 'utf8'),
+    ).not.toContain('t.tenant()')
   })
 
   it('refuses bad, internal and unknown tables', async () => {
@@ -266,7 +313,30 @@ describe('translations:import, :export and :missing', () => {
     } catch {
       linked = false
     }
-    if (linked) expect(await failure(run('link/x.json'))).toContain('inside the app folder')
+    if (linked) {
+      expect(await failure(run('link/x.json'))).toContain('inside the app folder')
+      const exported = (out2: string) =>
+        command(fx, 'translations:export').run({
+          args: {},
+          flags: { locale: 'fr', out: out2 },
+          out,
+        })
+      expect(await failure(exported('link/new/x.json'))).toContain('inside the app folder')
+      expect(existsSync(join(outside, 'new'))).toBe(false)
+    }
+    let fileLinked = true
+    try {
+      symlinkSync(join(outside, 'x.json'), join(fx.basePath, 'x-link.json'), 'file')
+    } catch {
+      fileLinked = false // Windows without the symlink privilege
+    }
+    if (fileLinked) expect(await failure(run('x-link.json'))).toContain('symbolic link')
+    writeFileSync(
+      join(fx.basePath, 'proto.json'),
+      '{"locale":"fr","messages":{"__proto__":{"polluted":"x"}}}',
+    )
+    expect(await failure(run('proto.json'))).toContain('not valid JSON')
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined()
   })
 
   it('exports overrides or effective strings, never overwriting a file', async () => {

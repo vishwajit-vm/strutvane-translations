@@ -496,4 +496,50 @@ describe('model routes', () => {
         .status,
     ).toBe(200)
   })
+
+  it('serves only tables whose class the app registered, and needs a tenant in a tenancy app', async () => {
+    const t = await translationsApp({ registerModels: false })
+    const id = await t.as(undefined, async () =>
+      Number((await Post.forceCreate({ title: 'A', owner_id: 'u1' }))['id']),
+    )
+    const owner = actor('u1')
+    expect((await t.json('GET', `${BASE}/models/posts/${id}`, { actor: owner })).status).toBe(404)
+    await t.json('GET', `${BASE}/models/posts/${id}`, { actor: owner })
+    expect(t.logger.messages('warn').filter((m) => m.includes('register(<Model>)'))).toHaveLength(1)
+    const tenancy = await translationsApp({ tenancy: true })
+    const platform = actor('admin', ['admin'])
+    const res = await tenancy.json('GET', `${BASE}/models/posts/1`, { actor: platform })
+    expect([res.status, res.body['code']]).toEqual([403, 'translations_tenant_required'])
+  })
+
+  it('never echoes a request’s field names', async () => {
+    const t = await translationsApp()
+    const id = await t.as(undefined, async () =>
+      Number((await Post.forceCreate({ title: 'A', owner_id: 'u1' }))['id']),
+    )
+    const res = await t.json('PUT', `${BASE}/models/posts/${id}/fr`, {
+      actor: actor('u1'),
+      body: { fields: { '<img src=x onerror=alert(1)>': 'x' } },
+    })
+    expect(res.status).toBe(422)
+    expect(JSON.stringify(res.body)).not.toContain('onerror')
+  })
+})
+
+describe('per-locale permissions', () => {
+  it('asks again with the imported locale, and names the locale a list reads', async () => {
+    const t = await translationsApp()
+    const fr = actor('f1', ['fr-translator'])
+    const imported = (locale: string) =>
+      t.json('POST', `${BASE}/import`, {
+        actor: fr,
+        body: { locale, messages: { 'nav.settings': 'Réglages' } },
+      })
+    expect((await imported('de')).status).toBe(403)
+    expect((await imported('fr')).status).toBe(200)
+    t.permissions?.seen.splice(0)
+    await t.json('GET', `${BASE}/strings`, { actor: fr })
+    await t.json('GET', `${BASE}/missing`, { actor: fr })
+    expect(t.permissions?.seen.map((s) => s.context?.['locale'])).toEqual(['en', 'en'])
+  })
 })

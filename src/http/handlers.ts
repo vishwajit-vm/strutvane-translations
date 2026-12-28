@@ -33,7 +33,7 @@ import { parseRef, TABLE_NAME } from '../names.ts'
 import type { Row } from '../orm.ts'
 import { mayRecord } from '../policy.ts'
 import type { TranslationService } from '../service.ts'
-import type { TranslatableSettings } from '../settings.ts'
+import { isPlainObject, type TranslatableSettings } from '../settings.ts'
 import type { ScopeName } from '../strings.ts'
 import { canonicalOrUndefined } from '../validate.ts'
 import { parseFieldsBody, parseImportBody, parseValueBody } from './body.ts'
@@ -107,7 +107,7 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
   const admin = (
     ctx: HttpContext,
     permission: 'view' | 'update',
-    locale: () => string | undefined,
+    locale: () => string | undefined | Promise<string | undefined>,
     work: (actor: Actor, scope: ScopeName) => Promise<Response>,
   ): Promise<Response> =>
     guard(async () => {
@@ -115,7 +115,7 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
       if (actor === null) return problem('translations_unauthenticated')
       const scope = scopeOf(actor, { tenancy: options.tenancy })
       const name: Permission = settings.permissions[permission]
-      const context = { locale: canonicalOrUndefined(locale()) ?? null, scope }
+      const context = { locale: canonicalOrUndefined(await locale()) ?? null, scope }
       if (!(await allowed(options, actor, name, context))) return problem('translations_forbidden')
       return work(actor, scope)
     })
@@ -128,6 +128,17 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
   }
   const refLocale = (ctx: HttpContext): string | undefined => parseRef(ctx.param('ref'))?.locale
 
+  const warned = new Set<string>()
+  /** Say once per table why its model routes answer 404 (the app never registered its class). */
+  const unregistered = (table: string): void => {
+    if (warned.has(table)) return
+    warned.add(table)
+    options.logger.warn(
+      'translations: model routes need the app’s class; call translations().register(<Model>) in a provider’s boot()',
+      { table },
+    )
+  }
+
   /** The record in the URL, if the caller may view it; otherwise the same 404 for every reason. */
   const visibleRecord = async (
     ctx: HttpContext,
@@ -136,6 +147,10 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
     const table = ctx.param('table')
     if (!TABLE_NAME.test(table) || !Object.hasOwn(settings.models, table))
       throw new TranslationsError('translations_not_found')
+    if (!service.content.isRegistered(table)) {
+      unregistered(table)
+      throw new TranslationsError('translations_not_found')
+    }
     const config = service.content.config(table)
     const row = await service.content.find(table, ctx.param('id'))
     if (
@@ -155,7 +170,8 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
     guard(async () => {
       const actor: Actor | null = ctx.user
       if (actor === null) return problem('translations_unauthenticated')
-      scopeOf(actor, { tenancy: options.tenancy })
+      if (scopeOf(actor, { tenancy: options.tenancy }) !== 'tenant' && options.tenancy)
+        return problem('translations_tenant_required')
       const { row, config } = await visibleRecord(ctx, actor)
       if (
         ability === 'update' &&
@@ -201,7 +217,7 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
       return admin(
         ctx,
         'view',
-        () => query.value?.locale,
+        () => query.value?.locale ?? settings.fallbackLocale,
         async () => {
           const parsed = query.unwrap()
           const page = await strings.list({
@@ -265,7 +281,7 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
       return admin(
         ctx,
         'view',
-        () => query.value?.locale,
+        () => query.value?.locale ?? settings.fallbackLocale,
         async () => {
           const parsed = query.unwrap()
           const locale = parsed.locale ?? settings.fallbackLocale
@@ -305,21 +321,35 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
       )
     },
 
-    importFile: (ctx) =>
-      admin(
+    importFile: (ctx) => {
+      let read: { readonly body: unknown } | { readonly error: unknown } = { body: undefined }
+      return admin(
         ctx,
         'update',
-        () => undefined,
+        // The permission check names the locale being imported (a provider may grant rights per
+        // locale). A body that can't be read, or is invalid, is reported only after the check.
+        async () => {
+          try {
+            read = { body: await ctx.body() }
+          } catch (error) {
+            read = { error }
+            return undefined
+          }
+          const locale = isPlainObject(read.body) ? read.body['locale'] : undefined
+          return typeof locale === 'string' ? locale : undefined
+        },
         async (actor, scope) => {
+          if ('error' in read) throw read.error
           parseNoQuery(ctx.query)
-          const body = parseImportBody(await ctx.body())
+          const body = parseImportBody(read.body)
           const result = await strings.import(
             { locale: body.locale, messages: body.messages },
             { scope, mode: body.mode, dryRun: body.dryRun, by: actor.id },
           )
           return json(200, { data: result })
         },
-      ),
+      )
+    },
 
     record: (ctx) =>
       recordRoute(ctx, 'view', async (row, config) => {

@@ -7,7 +7,7 @@
 - Tests: units, fuzz (fast-check), service, models, http (attack-style), rls (PGlite runtime role), provider + commands, installer, type-level. SQLite and PGlite.
 
 ## Half-done
-- Gate 3x, security review, package PR (see the PR body once opened).
+- Security review done; every finding fixed with a regression test (described neutrally in the PR). Gate 3x after the fixes, then the package PR.
 
 ## How to verify
 - `npm ci && npm run ci` (no Docker needed).
@@ -22,6 +22,7 @@
 7. `table-timeline` requires a time field (`updatedAt: null` for untouched keys).
 8. RFC-0029 items: untyped `Model` bridge (`src/orm.ts`), no package model registry.
 9. `isInternalTable` / naming helpers are internal (copied list in `src/names.ts`).
+10. No exported safe JSON parser for files: the import command uses `JSON.parse` with a reviver refusing prototype keys.
 
 ## Follow-ups outside this repo
 - Add `translations` to strutvane-tooling `manifest.json` targets.

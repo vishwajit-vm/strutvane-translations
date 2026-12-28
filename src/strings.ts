@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto'
 import type { Logger, ValidationIssue } from '@strutvane/framework/contracts'
 import { baseLanguage, formatMessage, type MessageParam } from '@strutvane/framework/core'
 import { currentTenant } from '@strutvane/framework/database'
-import type { Dictionary, OverrideCache, OverrideScope } from './cache.ts'
+import type { Dictionary, OverrideCache, OverrideScope, UpdateTimes } from './cache.ts'
 import type { SourceCatalog } from './catalog.ts'
 import { errorName, invalid, issue, MAX_ISSUES, TranslationsError } from './errors.ts'
 import { CATALOG_KEY, refOf } from './names.ts'
@@ -502,14 +502,21 @@ export class StringTranslations {
   async #times(locale: string): Promise<ReadonlyMap<string, string | null>> {
     const times = new Map<string, string | null>()
     for (const scope of this.#readScopes())
-      for (const row of await this.#o.store.rows(scope, locale)) {
-        const known = times.get(row.key)
-        if (
-          known === undefined ||
-          (row.updatedAt !== null && (known === null || row.updatedAt > known))
-        )
-          times.set(row.key, row.updatedAt)
+      for (const [key, updatedAt] of Object.entries(await this.#scopeTimes(scope, locale))) {
+        const known = times.get(key)
+        if (known === undefined || (updatedAt !== null && (known === null || updatedAt > known)))
+          times.set(key, updatedAt)
       }
+    return times
+  }
+
+  /** One scope's update times, cached like its dictionary (the list reads them per request). */
+  async #scopeTimes(scope: OverrideScope, locale: string): Promise<UpdateTimes> {
+    const cached = await this.#o.cache?.getTimes(scope, locale)
+    if (cached !== undefined) return cached
+    const times = Object.create(null) as Record<string, string | null>
+    for (const row of await this.#o.store.rows(scope, locale)) times[row.key] = row.updatedAt
+    await this.#o.cache?.putTimes(scope, locale, times)
     return times
   }
 

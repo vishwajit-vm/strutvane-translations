@@ -7,7 +7,13 @@ import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { parseRef } from '../src/names.ts'
 import { resolveSettings } from '../src/settings.ts'
-import { checkMessage, checkText, hasForbiddenHtml, placeholdersOf } from '../src/validate.ts'
+import {
+  checkMessage,
+  checkText,
+  hasForbiddenHtml,
+  placeholdersOf,
+  strictPlaceholders,
+} from '../src/validate.ts'
 
 const RUNS = { numRuns: 400 }
 const pieces = fc.constantFrom(
@@ -104,5 +110,62 @@ describe('fuzz', () => {
       }),
       RUNS,
     )
+  })
+})
+
+describe('strict template rules', () => {
+  it('refuses unbalanced, over-nested and oversized templates quickly', () => {
+    for (const unit of [
+      '{a,plural,other{',
+      '{a,plural,one{x}other{',
+      '{{{',
+      '{a, plural, other {{b}',
+    ]) {
+      const value = unit.repeat(Math.ceil(1900 / unit.length)).slice(0, 1900)
+      const start = performance.now()
+      const result = checkMessage('ui.k', value, ['value'], {
+        source: undefined,
+        max: 2000,
+        html: [],
+      })
+      expect(performance.now() - start).toBeLessThan(250)
+      expect('issues' in result && result.issues[0]?.code).toBe('malformed_message')
+    }
+    const deep = `${'{n, plural, other {'.repeat(7)}x${'}}'.repeat(7)}`
+    expect(
+      checkMessage('ui.k', deep, ['v'], { source: undefined, max: 2000, html: [] }),
+    ).toMatchObject({
+      issues: [{ code: 'malformed_message' }],
+    })
+    const tooMany = '{a}'.repeat(65)
+    expect(
+      checkMessage('ui.k', tooMany, ['v'], { source: undefined, max: 2000, html: [] }),
+    ).toMatchObject({
+      issues: [{ code: 'malformed_message' }],
+    })
+  })
+
+  it('strictPlaceholders refuses stray braces and accepts what the formatter accepts', () => {
+    expect(strictPlaceholders('a } b')).toBeUndefined()
+    expect(strictPlaceholders('{ x y }')).toBeUndefined()
+    expect(strictPlaceholders('{n, plural, one {# item} other {# items}} {who}')).toEqual(
+      new Set(['n', 'who']),
+    )
+    fc.assert(
+      fc.property(template, (text) => {
+        const strict = strictPlaceholders(text)
+        if (strict !== undefined) {
+          expect(formatMessage(text, {}, 'en').malformed).toBe(false)
+          expect(strict).toEqual(placeholdersOf(text))
+        }
+      }),
+      RUNS,
+    )
+  })
+
+  it('placeholdersOf stays bounded on a pathological code template', () => {
+    const start = performance.now()
+    placeholdersOf('{a,plural,other{'.repeat(120))
+    expect(performance.now() - start).toBeLessThan(2000)
   })
 })

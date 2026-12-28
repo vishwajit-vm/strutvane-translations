@@ -64,7 +64,7 @@ sortByTranslation(rows, 'title', { locale: 'fr' })
 await whereTranslation(Post.query(), 'title', { startsWith: 'Bon' }, { locale: 'fr' }).get()
 ```
 
-The model's own column holds the source language; the side table never stores it.
+The model's own column holds the source language; the side table never stores it. Register your model classes in a provider's `boot()` (`translations().register(Post)`): records then load through your class, so its global scopes apply, and the HTTP model routes serve only registered tables.
 
 ## HTTP API (under `/api/_translations`)
 
@@ -73,7 +73,7 @@ The model's own column holds the source language; the side table never stores it
 | `GET /bundle?locale=` | nothing while `bundle.public` (default), else a signed-in user |
 | `GET /strings`, `/strings/{locale~key}`, `/missing`, `/export` | `translations.view` |
 | `PUT`/`DELETE /strings/{locale~key}`, `POST /import` | `translations.update` |
-| `GET /models/{table}/{id}` | `view` on the record (its model's policy) |
+| `GET /models/{table}/{id}` | `view` on the record (its model's policy); only tables whose class you registered with `translations().register(Post)` |
 | `PUT`/`DELETE /models/{table}/{id}/{locale}` | `view` and `update` on the record |
 
 The scope comes from the request: a team request reads and writes that team's overrides, a platform request the app's.

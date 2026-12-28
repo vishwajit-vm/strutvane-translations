@@ -22,9 +22,10 @@ import type { Actor, Permission, PermissionProvider } from '@strutvane/framework
 import { currentTenant } from '@strutvane/framework/database'
 import { errorName, TranslationsError } from './errors.ts'
 import type { ScopeName } from './strings.ts'
+import { CHECK_TIMEOUT_MS, withTimeout } from './timeout.ts'
 
 /** The budget of one permission check: slower is a refusal. */
-export const PERMISSION_TIMEOUT_MS = 2_000
+export const PERMISSION_TIMEOUT_MS: number = CHECK_TIMEOUT_MS
 
 /**
  * The scope a request works in (see the module docs).
@@ -69,15 +70,11 @@ export async function allowed(
 ): Promise<boolean> {
   const provider = options.permissions()
   if (provider === undefined) return false
-  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const decision: unknown = await Promise.race([
-      Promise.resolve().then(() => provider.can(actor, permission, undefined, context)),
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), PERMISSION_TIMEOUT_MS)
-        timer.unref?.()
-      }),
-    ])
+    const decision: unknown = await withTimeout(
+      () => provider.can(actor, permission, undefined, context),
+      PERMISSION_TIMEOUT_MS,
+    )
     return (
       typeof decision === 'object' &&
       decision !== null &&
@@ -89,7 +86,5 @@ export async function allowed(
       error: errorName(error),
     })
     return false
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
   }
 }

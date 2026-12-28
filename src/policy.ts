@@ -6,10 +6,11 @@
  * @module
  */
 import type { AuthUser, PolicyRegistry } from '@strutvane/framework'
+import { CHECK_TIMEOUT_MS, withTimeout } from './timeout.ts'
 
 /**
  * May `user` do `ability` to `record` of the model named `modelName`? No policy, no such method,
- * an error or any answer but `true` denies.
+ * an error, a check slower than {@link CHECK_TIMEOUT_MS} or any answer but `true` denies.
  *
  * @example
  * await mayRecord(registry, 'Post', 'update', ctx.user, post)
@@ -22,7 +23,11 @@ export async function mayRecord(
   record: object,
 ): Promise<boolean> {
   try {
-    return (await registry.allows({ name: modelName }, ability, user, record)) === true
+    const answer = await withTimeout(
+      () => registry.allows({ name: modelName }, ability, user, record),
+      CHECK_TIMEOUT_MS,
+    )
+    return answer === true
   } catch {
     return false
   }

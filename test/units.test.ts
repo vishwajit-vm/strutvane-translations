@@ -2,13 +2,13 @@
  * Pure building blocks: names, settings, validation, resolution order, cache, query/body parsers,
  * responses, screens, messages, access checks and the query helpers.
  */
-import type { CacheStore } from '@strutvane/framework'
+import { CacheRepository, type CacheStore, MemoryCacheStore } from '@strutvane/framework'
 import type { Actor, PermissionProvider } from '@strutvane/framework/contracts'
 import { defineMessages, type Messages } from '@strutvane/framework/core'
 import { runWithTenant } from '@strutvane/framework/database'
 import { describe, expect, it, vi } from 'vitest'
 import { allowed, PERMISSION_TIMEOUT_MS, scopeOf } from '../src/access.ts'
-import { cacheKey, OverrideCache, readDictionary } from '../src/cache.ts'
+import { cacheKey, OverrideCache, readDictionary, readTimes } from '../src/cache.ts'
 import { SourceCatalog } from '../src/catalog.ts'
 import {
   errorName,
@@ -445,6 +445,42 @@ class MapStore {
 }
 
 describe('cache', () => {
+  it('caches update times beside the templates, and one forget clears both', async () => {
+    const cache = new OverrideCache({ store: new MapStore() as unknown as CacheStore, ttl: 60 })
+    const app = { kind: 'app' } as const
+    await cache.put(app, 'fr', { 'nav.home': 'Accueil' })
+    await cache.putTimes(app, 'fr', { 'nav.home': '2026-12-28T00:00:00.000Z', other: null })
+    expect(await cache.getTimes(app, 'fr')).toEqual({
+      'nav.home': '2026-12-28T00:00:00.000Z',
+      other: null,
+    })
+    expect(cacheKey(app, 'fr', 'times')).not.toBe(cacheKey(app, 'fr'))
+    await cache.forget(app, 'fr')
+    expect(await cache.get(app, 'fr')).toBeUndefined()
+    expect(await cache.getTimes(app, 'fr')).toBeUndefined()
+    expect(readTimes({ a: 1 })).toBeUndefined()
+    expect(readTimes([])).toBeUndefined()
+    expect(readTimes(null)).toBeUndefined()
+  })
+
+  it('keeps app entries app-wide on the framework repository, so one forget clears every tenant', async () => {
+    const repo = new CacheRepository({
+      store: new MemoryCacheStore({ clock: { now: () => Date.now() } }),
+      name: 'default',
+      clock: { now: () => Date.now() },
+    })
+    const cache = new OverrideCache({ store: repo, ttl: 300 })
+    await runWithTenant(TENANT_A, () => cache.put({ kind: 'app' }, 'fr', { 'nav.home': 'OLD' }))
+    expect(await cache.get({ kind: 'app' }, 'fr')).toEqual({ 'nav.home': 'OLD' })
+    await cache.forget({ kind: 'app' }, 'fr')
+    expect(await runWithTenant(TENANT_A, () => cache.get({ kind: 'app' }, 'fr'))).toBeUndefined()
+    await cache.put({ kind: 'tenant', tenant: TENANT_A }, 'fr', { 'nav.home': 'A' })
+    expect(
+      await runWithTenant(TENANT_B, () => cache.get({ kind: 'tenant', tenant: TENANT_B }, 'fr')),
+    ).toBeUndefined()
+    expect(await cache.get({ kind: 'tenant', tenant: TENANT_A }, 'fr')).toEqual({ 'nav.home': 'A' })
+  })
+
   it('keys never collide across scopes, tenants or locales', () => {
     const keys = new Set([
       cacheKey({ kind: 'app' }, 'fr'),
@@ -753,6 +789,20 @@ describe('access', () => {
         {},
       ),
     ).toBe(false)
+    vi.useFakeTimers()
+    try {
+      const hung = mayRecord(
+        registry(() => new Promise(() => undefined)),
+        'Post',
+        'update',
+        null,
+        {},
+      )
+      await vi.advanceTimersByTimeAsync(PERMISSION_TIMEOUT_MS + 1)
+      expect(await hung).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

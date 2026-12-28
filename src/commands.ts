@@ -15,14 +15,14 @@
  *
  * @module
  */
-import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { AnyCommand } from '@strutvane/framework/console'
 import { defineCommand } from '@strutvane/framework/console'
 import { runWithTenant } from '@strutvane/framework/database'
 import { isTranslationsError, TranslationsError } from './errors.ts'
 import { sideTableMigrationSource } from './install/stubs.ts'
-import { isInternalTable, sideTableFor, TABLE_NAME, TENANT_OVERRIDES_TABLE } from './names.ts'
+import { isInternalTable, sideTableFor, TABLE_NAME } from './names.ts'
 import { columnsOf } from './orm.ts'
 import type { TranslationService } from './service.ts'
 import type { TranslationsSettings } from './settings.ts'
@@ -88,7 +88,6 @@ function tableCommand(options: CommandOptions): AnyCommand {
           : { table: configured.sideTable, foreignKey: configured.foreignKey }
       const facts = await options.run(async () => ({
         parent: columnsOf(table),
-        tenant: columnsOf(TENANT_OVERRIDES_TABLE),
       }))
       if (facts.parent === undefined)
         throw usage(
@@ -101,10 +100,11 @@ function tableCommand(options: CommandOptions): AnyCommand {
           `${table} needs an id primary key (t.id() or t.uuid('id').primary()) to be translated.`,
           'translations:table',
         )
-      const tenantColumn =
-        facts.tenant === undefined
-          ? undefined
-          : [...facts.tenant.entries()].find(([, column]) => column.tenant === true)?.[0]
+      // The side table follows its parent: tenant-scoped exactly when the parent has a tenant
+      // column (then RLS and the composite foreign key apply), whatever the install decided.
+      const tenantColumn = [...facts.parent.entries()].find(
+        ([, column]) => column.tenant === true,
+      )?.[0]
       const folder = join(options.basePath, 'database', 'migrations')
       await mkdir(folder, { recursive: true })
       const suffix = `_create_${side.table}_table.ts`
@@ -166,7 +166,7 @@ function importCommand(options: CommandOptions): AnyCommand {
         )
       let parsed: unknown
       try {
-        parsed = JSON.parse(await readFile(path, 'utf8'))
+        parsed = parseJsonFile(await readFile(path, 'utf8'))
       } catch {
         throw usage(`${file} is not valid JSON.`, 'translations:import')
       }
@@ -222,6 +222,14 @@ function exportCommand(options: CommandOptions): AnyCommand {
       if (typeof out === 'string') {
         const path = await insideApp(options.basePath, out, 'translations:export')
         await mkdir(dirname(path), { recursive: true })
+        // Checked again once the folders exist: one may have been swapped for a link meanwhile.
+        if (
+          !isInside(
+            await realpath(options.basePath),
+            join(await realpath(dirname(path)), basename(path)),
+          )
+        )
+          throw usage(`${out} must be a file inside the app folder.`, 'translations:export')
         await writeFile(path, text, { flag: 'wx' }).catch((error: unknown) => {
           if ((error as { readonly code?: unknown }).code === 'EEXIST')
             throw usage(`${out} exists; choose another file.`, 'translations:export')
@@ -273,16 +281,46 @@ function scoped<T>(
   return options.run(() => runWithTenant(tenant, () => work('tenant')))
 }
 
-/** A path inside the app folder (symlinks resolved), or a usage error. */
+/**
+ * A path inside the app folder, or a usage error. The deepest folder that exists is resolved
+ * (symlinks followed) before the check, so a linked folder can't lead outside; the file itself
+ * must not be a symbolic link.
+ */
 async function insideApp(basePath: string, file: string, command: string): Promise<string> {
   const root = await realpath(basePath)
   const target = resolve(root, file)
-  const parent = await realpath(dirname(target)).catch(() => dirname(target))
-  const full = join(parent, relative(dirname(target), target))
-  const rel = relative(root, full)
-  if (rel === '' || rel.startsWith(`..${sep}`) || rel === '..' || isAbsolute(rel))
-    throw usage(`${file} must be a file inside the app folder.`, command)
+  const missing: string[] = [basename(target)]
+  let folder = dirname(target)
+  let real: string | undefined
+  while (real === undefined) {
+    real = await realpath(folder).catch(() => undefined)
+    if (real !== undefined) break
+    const up = dirname(folder)
+    if (up === folder) throw usage(`${file} must be a file inside the app folder.`, command)
+    missing.unshift(basename(folder))
+    folder = up
+  }
+  const full = join(real, ...missing)
+  if (!isInside(root, full)) throw usage(`${file} must be a file inside the app folder.`, command)
+  const link = await lstat(full).catch(() => undefined)
+  if (link?.isSymbolicLink() === true)
+    throw usage(`${file} is a symbolic link; name the file itself.`, command)
   return full
+}
+
+/** Is `path` strictly inside `root`? */
+function isInside(root: string, path: string): boolean {
+  const rel = relative(root, path)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+/** `JSON.parse`, refusing prototype keys (a file is outside input). */
+function parseJsonFile(text: string): unknown {
+  return JSON.parse(text, (key: string, value: unknown) => {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype')
+      throw new SyntaxError('prototype key')
+    return value
+  })
 }
 
 function modelOf(sideTable: string): string {

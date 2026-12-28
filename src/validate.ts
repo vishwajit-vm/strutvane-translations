@@ -63,32 +63,105 @@ export function codePoints(text: string): number {
   return count
 }
 
+/** The most `{` a stored message may hold. */
+export const MAX_BRACES = 64
+
+/** The deepest brace nesting a stored message may use (a plural inside a plural, with arguments). */
+export const MAX_BRACE_DEPTH = 6
+
+/** The most characters the tolerant scan visits (code templates are trusted, but bounded anyway). */
+const MAX_STEPS = 200_000
+
 /**
  * The placeholder names a message template uses (`{name}` and `{name, plural, …}`, at any depth),
  * following the framework formatter's grammar: text inside a plural branch is literal, `#` is not
- * a placeholder, and a malformed brace is literal text.
+ * a placeholder, and a malformed brace is literal text. Bounded: a pathological template stops
+ * after a fixed number of steps.
  *
  * @example
  * placeholdersOf('{count, plural, one {# item} other {# items}} for {name}') // Set { 'count', 'name' }
  */
 export function placeholdersOf(template: string): ReadonlySet<string> {
   const names = new Set<string>()
-  scanNodes({ src: template, pos: 0 }, 0, false, names)
+  scanNodes(
+    { src: template, pos: 0, state: { strict: false, failed: false, steps: 0 } },
+    0,
+    false,
+    names,
+  )
   return names
+}
+
+/**
+ * Parse a template in one forward pass, refusing anything the tolerant grammar would treat as
+ * literal text: every `{` must open a valid argument, every `}` must close one, and the template
+ * stays within {@link MAX_BRACES} and {@link MAX_BRACE_DEPTH}. Returns the placeholder names, or
+ * `undefined` when the template is not strictly well-formed.
+ *
+ * **Why:** a stored value is rendered on every request, so only templates with one clear reading
+ * are kept: no stray braces for the formatter to treat as text, and a bounded size and depth.
+ *
+ * @example
+ * strictPlaceholders('{n, plural, one {# item} other {# items}}') // Set { 'n' }
+ * strictPlaceholders('{ unclosed') // undefined
+ */
+export function strictPlaceholders(template: string): ReadonlySet<string> | undefined {
+  let braces = 0
+  let depth = 0
+  for (const ch of template) {
+    if (ch === '{') {
+      braces += 1
+      depth += 1
+      if (braces > MAX_BRACES || depth > MAX_BRACE_DEPTH) return undefined
+    } else if (ch === '}') {
+      depth -= 1
+      if (depth < 0) return undefined
+    }
+  }
+  if (depth !== 0) return undefined
+  const names = new Set<string>()
+  const cursor: Cursor = { src: template, pos: 0, state: { strict: true, failed: false, steps: 0 } }
+  scanNodes(cursor, 0, false, names)
+  return cursor.state.failed ? undefined : names
+}
+
+interface ScanState {
+  readonly strict: boolean
+  failed: boolean
+  steps: number
 }
 
 interface Cursor {
   readonly src: string
   pos: number
+  readonly state: ScanState
 }
 
 function scanNodes(cursor: Cursor, depth: number, inBranch: boolean, names: Set<string>): void {
-  while (cursor.pos < cursor.src.length) {
+  const { state } = cursor
+  while (cursor.pos < cursor.src.length && !state.failed) {
+    state.steps += 1
+    if (state.steps > MAX_STEPS) {
+      state.failed = true
+      return
+    }
     const ch = cursor.src[cursor.pos]
-    if (ch === '}' && inBranch) return
+    if (ch === '}') {
+      if (inBranch) return
+      if (state.strict) {
+        state.failed = true
+        return
+      }
+    }
     if (ch === '{') {
       const start = cursor.pos
-      if (depth >= MAX_DEPTH || !scanArgument(cursor, depth, names)) cursor.pos = start + 1
+      if (depth >= MAX_DEPTH || !scanArgument(cursor, depth, names)) {
+        if (state.strict) {
+          state.failed = true
+          return
+        }
+        cursor.pos = start + 1
+      }
       continue
     }
     cursor.pos += 1
@@ -122,9 +195,9 @@ function scanArgument(cursor: Cursor, depth: number, names: Set<string>): boolea
     }
     const selector = /^(?:=\d+|zero|one|two|few|many|other)\s*\{/.exec(src.slice(pos, pos + 32))
     if (selector === null) return false
-    const branch: Cursor = { src, pos: pos + selector[0].length }
+    const branch: Cursor = { src, pos: pos + selector[0].length, state: cursor.state }
     scanNodes(branch, depth + 1, true, found)
-    if (src[branch.pos] !== '}') return false
+    if (cursor.state.failed || src[branch.pos] !== '}') return false
     pos = branch.pos + 1
   }
 }
@@ -167,13 +240,14 @@ export function checkMessage(
   const issues: ValidationIssue[] = []
   if (hasForbiddenHtml(text.value, matchesPrefix(key, rules.html)))
     issues.push(issue(path, 'html_not_allowed'))
-  if (formatMessage(text.value, {}, 'en').malformed) {
+  // The strict parse first (see strictPlaceholders), then the framework's own formatter.
+  const got = strictPlaceholders(text.value)
+  if (got === undefined || formatMessage(text.value, {}, 'en').malformed) {
     issues.push(issue(path, 'malformed_message'))
     return { issues }
   }
   if (rules.source !== undefined) {
     const expected = placeholdersOf(rules.source)
-    const got = placeholdersOf(text.value)
     const missing = [...expected].filter((name) => !got.has(name)).sort()
     const unknown = [...got].filter((name) => !expected.has(name)).sort()
     // Names come from the source template (ours) or are refused ones; only the expected names are
