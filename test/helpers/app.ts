@@ -388,6 +388,13 @@ export interface TranslationsAppOptions {
   readonly providers?: readonly (new () => ServiceProvider)[]
   /** Extra config files. */
   readonly config?: Readonly<Record<string, unknown>>
+  /**
+   * Leave the `tenancy` config key out and write this as `config/tenancy.ts` instead (the
+   * runtime's second source), or `null` for neither.
+   */
+  readonly tenancyFile?: string | null
+  /** More code catalogs the app loads. */
+  readonly messages?: readonly MessageCatalog[]
 }
 
 /** What {@link translationsApp} returns. */
@@ -442,6 +449,10 @@ export async function translationsApp(
   const basePath = tempDir('translations-app-')
   mkdirSync(join(basePath, 'storage', 'framework'), { recursive: true })
   mkdirSync(join(basePath, 'storage', 'logs'), { recursive: true })
+  if (typeof options.tenancyFile === 'string') {
+    mkdirSync(join(basePath, 'config'), { recursive: true })
+    writeFileSync(join(basePath, 'config', 'tenancy.ts'), options.tenancyFile)
+  }
   const replay = await replayFor(tenancy)
   const connection =
     engine === 'sqlite'
@@ -487,7 +498,7 @@ export async function translationsApp(
   }
   class TestProvider extends ServiceProvider {
     override register(app: Application): void {
-      for (const catalog of APP_MESSAGES) app.addMessages(catalog)
+      for (const catalog of [...APP_MESSAGES, ...(options.messages ?? [])]) app.addMessages(catalog)
     }
     override boot(app: Application): void {
       // The auth package's job in a real app: the actor's tenant becomes the request's tenant.
@@ -520,7 +531,9 @@ export async function translationsApp(
         url: 'http://localhost',
         key: APP_KEY,
       })),
-      tenancy: defineConfig(() => ({ enabled: tenancy, column: 'tenant_id' })),
+      ...(options.tenancyFile === undefined
+        ? { tenancy: defineConfig(() => ({ enabled: tenancy, column: 'tenant_id' })) }
+        : {}),
       ...(settings === null ? {} : { translations: defineConfig(() => settings) }),
       ...Object.fromEntries(
         Object.entries(options.config ?? {}).map(([name, value]) => [

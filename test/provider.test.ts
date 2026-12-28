@@ -18,6 +18,7 @@ import { TranslationServiceToken } from '../src/tokens.ts'
 import { translations } from '../src/translations.ts'
 import {
   actor,
+  DEFAULT_SETTINGS,
   TENANT_A,
   TENANT_B,
   type TranslationsApp,
@@ -215,6 +216,22 @@ describe('translations:table', () => {
     expect(readFileSync(join(folder, uuid.data.file), 'utf8')).toContain(
       "t.foreignUuid('project_id')",
     )
+  })
+
+  it('refuses an existing side table it did not write, and a field that is not text', async () => {
+    const fx = await translationsApp()
+    const { out } = output()
+    const table = command(fx, 'translations:table')
+    await expect(table.run({ args: { table: 'posts' }, flags: {}, out })).rejects.toThrow(
+      /post_translations already exists in the schema/,
+    )
+    const fresh = await translationsApp({
+      hiddenTables: SIDE_TABLES,
+      settings: { ...DEFAULT_SETTINGS, models: { posts: { fields: ['title', 'views'] } } },
+    })
+    await expect(
+      command(fresh, 'translations:table').run({ args: { table: 'posts' }, flags: {}, out }),
+    ).rejects.toThrow(/posts.views is not a string or text column/)
   })
 
   it('follows the parent table’s tenancy, not the override tables', async () => {

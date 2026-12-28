@@ -8,6 +8,8 @@ import { join } from 'node:path'
 import { replayInSandbox } from '@strutvane/framework/database'
 import { checkIdempotent, runInstaller } from '@strutvane/framework/devkit'
 import { describe, expect, it } from 'vitest'
+import { excludeResource } from '../src/install/auth.ts'
+import { packageTablesIn, TranslationsInstallError } from '../src/install/clash.ts'
 import {
   CONFIG_PATH,
   CONFIG_SOURCE,
@@ -60,6 +62,20 @@ function skeleton(tenancy?: boolean, column?: string): string {
 }
 
 const read = (root: string, path: string): string => readFileSync(join(root, path), 'utf8')
+
+const AUTH_CONFIG = `export default {
+  roles: {
+    admin: { scope: 'global', permissions: ['*'] },
+    member: { scope: 'global', permissions: ['*.viewAny', '*.view'] },
+  },
+  // Records no \`*\` pattern ever reaches.
+  wildcardExclude: [
+    'user',
+    'auditEvent',
+  ],
+  newModelDefaults: 'inherit-role-patterns',
+}
+`
 
 describe('installer', () => {
   it('writes config and migration and lists the provider and config, without env keys', async () => {
@@ -195,5 +211,204 @@ export default migration({
     expect(sideTableMigrationSource({ ...base, tenancy: true, tenantColumn: 'team_id' })).toContain(
       "t.tenant('team_id')",
     )
+  })
+})
+
+describe('installer: role wildcards (config/auth.ts)', () => {
+  it('adds translations to wildcardExclude once, grants nothing, and keeps it on uninstall', async () => {
+    const root = skeleton()
+    writeFileSync(join(root, 'config', 'auth.ts'), AUTH_CONFIG)
+    const result = await runInstaller(installer, { projectRoot: root })
+    const auth = read(root, 'config/auth.ts')
+    expect(auth).toContain("    'auditEvent',\n    'translations',\n  ],")
+    // No role is granted either permission.
+    expect(auth).not.toContain('translations.')
+    expect(result.messages.map((m) => m.message).join('\n')).toContain(
+      "Added 'translations' to wildcardExclude",
+    )
+    expect(await checkIdempotent(installer, { projectRoot: root })).toEqual([])
+    await runInstaller(installer, { projectRoot: root, mode: 'uninstall' })
+    expect(read(root, 'config/auth.ts')).toBe(auth)
+  })
+
+  it('prints the manual step for an auth config it does not recognise, or a missing one', async () => {
+    const odd = skeleton()
+    writeFileSync(join(odd, 'config', 'auth.ts'), 'export default makeAuth()\n')
+    const oddRun = await runInstaller(installer, { projectRoot: odd })
+    expect(read(odd, 'config/auth.ts')).toBe('export default makeAuth()\n')
+    expect(oddRun.messages.filter((m) => m.level === 'warn').map((m) => m.message)).toEqual([
+      "config/auth.ts has no single wildcardExclude list to edit. Add 'translations' to wildcardExclude in config/auth.ts, or a role with '*.update' can change app-wide strings.",
+    ])
+    const missing = skeleton()
+    const missingRun = await runInstaller(installer, {
+      projectRoot: missing,
+      installedPackages: ['@strutvane/auth'],
+    })
+    expect(
+      missingRun.messages.some((m) => m.level === 'warn' && m.message.includes('was not found')),
+    ).toBe(true)
+    const none = skeleton()
+    const noneRun = await runInstaller(installer, { projectRoot: none })
+    expect(noneRun.messages.some((m) => m.level === 'warn')).toBe(false)
+  })
+
+  it('edits only a single flat wildcardExclude list, in its own layout', () => {
+    const edit = (source: string) => {
+      const result = excludeResource(source, 'translations')
+      return 'source' in result ? result.source : result.refused
+    }
+    expect(edit("wildcardExclude: ['user'],")).toBe("wildcardExclude: ['user', 'translations'],")
+    expect(edit("wildcardExclude: ['user',],")).toBe("wildcardExclude: ['user', 'translations',],")
+    expect(edit('wildcardExclude: [],')).toBe("wildcardExclude: ['translations'],")
+    expect(edit('wildcardExclude: [\n  ],')).toBe("wildcardExclude: [\n    'translations',\n  ],")
+    expect(edit("wildcardExclude: [\n  'user'\n],")).toBe(
+      "wildcardExclude: [\n  'user',\n  'translations'\n],",
+    )
+    const done = 'wildcardExclude: ["translations"]'
+    expect(edit(done)).toBe(done)
+    expect(edit('roles: {}')).toBe('unknown_shape')
+    expect(edit("a: { wildcardExclude: ['x'] }, b: { wildcardExclude: ['y'] }")).toBe(
+      'unknown_shape',
+    )
+    expect(edit('wildcardExclude: [list[0]]')).toBe('unknown_shape')
+  })
+
+  it('edits the JSON-shaped config create-strutvane writes (quoted key)', () => {
+    const json = `export default ${JSON.stringify({ roles: {}, wildcardExclude: ['user', 'auditEvent'] }, null, 2)}\n`
+    const result = excludeResource(json, 'translations')
+    expect('source' in result && result.source).toBe(
+      'export default {\n  "roles": {},\n  "wildcardExclude": [\n    "user",\n    "auditEvent",\n    \'translations\'\n  ]\n}\n',
+    )
+  })
+
+  it('reads code, not comments: a trailing comment stays valid, a commented list or name never counts', () => {
+    const edit = (source: string) => {
+      const result = excludeResource(source, 'translations')
+      return 'source' in result ? result.source : result.refused
+    }
+    // A comment after the last item: the comma goes after the item, the new item after the comment.
+    expect(edit("wildcardExclude: [\n  'user',\n  'session' // identity\n],")).toBe(
+      "wildcardExclude: [\n  'user',\n  'session', // identity\n  'translations'\n],",
+    )
+    expect(edit("wildcardExclude: [\n  'user', /* a, b */\n],")).toBe(
+      "wildcardExclude: [\n  'user', /* a, b */\n  'translations',\n],",
+    )
+    // A list in a comment is not the list.
+    expect(edit("// wildcardExclude: ['user']\nwildcardExclude: EXCLUDES,")).toBe('unknown_shape')
+    expect(edit("/* wildcardExclude: ['x'] */ wildcardExclude: ['user']")).toBe(
+      "/* wildcardExclude: ['x'] */ wildcardExclude: ['user', 'translations']",
+    )
+    // A name in a comment is not listed.
+    expect(edit("wildcardExclude: ['user' /* 'translations' later */]")).toBe(
+      "wildcardExclude: ['user', 'translations' /* 'translations' later */]",
+    )
+    // A `//` inside a string is not a comment.
+    expect(edit("note: 'http://x', wildcardExclude: ['user']")).toBe(
+      "note: 'http://x', wildcardExclude: ['user', 'translations']",
+    )
+  })
+
+  it("refuses when a role grants 'translations.*', which auth refuses for an excluded resource", async () => {
+    const source =
+      "roles: { ops: { permissions: ['translations.*'] } },\nwildcardExclude: ['user'],"
+    expect(excludeResource(source, 'translations')).toEqual({ refused: 'action_wildcard' })
+    // In a comment it doesn't count.
+    expect(
+      'source' in excludeResource(`// 'translations.*'\n${source.split('\n')[1]}`, 'translations'),
+    ).toBe(true)
+    const root = skeleton()
+    writeFileSync(join(root, 'config', 'auth.ts'), source)
+    const run = await runInstaller(installer, { projectRoot: root })
+    expect(read(root, 'config/auth.ts')).toBe(source)
+    expect(run.messages.find((m) => m.level === 'warn')?.message).toContain(
+      "replace it with 'translations.view' and 'translations.update'",
+    )
+  })
+})
+
+describe('installer: table-name clash', () => {
+  it('refuses, changing nothing, when the app already declares one of the tables', async () => {
+    const root = skeleton()
+    const theirs =
+      "export default migration({ up(schema) { schema.create('translation_overrides', (t) => { t.id() }) } })\n"
+    mkdirSync(join(root, 'database', 'migrations', 'old'), { recursive: true })
+    writeFileSync(join(root, 'database', 'migrations', 'old', '2025_01_01_texts.ts'), theirs)
+    // The installer kit wraps the installer's error; ours is its cause.
+    const failed = await runInstaller(installer, { projectRoot: root }).catch((e: unknown) => e)
+    expect((failed as Error).cause).toMatchObject({
+      code: 'translations_table_clash',
+      message: expect.stringContaining('database/migrations/old/2025_01_01_texts.ts'),
+    })
+    expect(read(root, 'bootstrap/providers.ts')).toBe(PROVIDERS)
+    expect(read(root, '.env')).toBe('APP_NAME=Blog\n')
+  })
+
+  it('names every clash, and finds models and raw SQL too', async () => {
+    const root = skeleton()
+    mkdirSync(join(root, 'app', 'models'), { recursive: true })
+    writeFileSync(
+      join(root, 'app', 'models', 'text.model.ts'),
+      "export const Text = Model('tenant_translation_overrides')\n",
+    )
+    writeFileSync(
+      join(root, 'database', 'migrations', '2025_01_02_raw.ts'),
+      'db.execute(`CREATE TABLE IF NOT EXISTS "public"."translation_overrides" (id int)`)\n',
+    )
+    const failed = await runInstaller(installer, { projectRoot: root }).catch((e: unknown) => e)
+    const error = (failed as Error).cause
+    expect(error).toBeInstanceOf(TranslationsInstallError)
+    expect((error as Error).message).toContain(
+      'Also: "tenant_translation_overrides" in app/models/text.model.ts.',
+    )
+  })
+
+  it('recognises declarations, not columns or other tables', () => {
+    expect(packageTablesIn("schema.rename('legacy', 'translation_overrides')")).toEqual([
+      'translation_overrides',
+    ])
+    expect(packageTablesIn('create table `tenant_translation_overrides` (')).toEqual([
+      'tenant_translation_overrides',
+    ])
+    expect(packageTablesIn("t.string('translation_overrides')")).toEqual([])
+    expect(packageTablesIn("schema.create('translations', (t) => {})")).toEqual([])
+  })
+
+  it('skips its own migration, so a second run still succeeds', async () => {
+    const root = skeleton()
+    await runInstaller(installer, { projectRoot: root })
+    const again = await runInstaller(installer, { projectRoot: root })
+    expect(again.messages.some((m) => m.message.includes('needs the table'))).toBe(false)
+  })
+})
+
+describe('installer: tenancy it can not read', () => {
+  it.each([
+    ['computed', "export default { enabled: process.env.TEAMS === 'on', column: 'tenant_id' }\n"],
+    ['missing', "export default { column: 'tenant_id' }\n"],
+    ['twice', 'export default { enabled: false, other: { enabled: true } }\n'],
+  ])('refuses a %s enabled without --tenancy / --no-tenancy, changing nothing', async (_, file) => {
+    const root = skeleton()
+    writeFileSync(join(root, 'config', 'tenancy.ts'), file)
+    const failed = await runInstaller(installer, { projectRoot: root }).catch((e: unknown) => e)
+    expect((failed as Error).cause).toMatchObject({
+      code: 'translations_tenancy_unknown',
+      message: expect.stringContaining('--tenancy or --no-tenancy'),
+    })
+    expect(read(root, 'bootstrap/providers.ts')).toBe(PROVIDERS)
+    const answered = await runInstaller(installer, {
+      projectRoot: root,
+      answers: { tenancy: true },
+    })
+    expect(answered.committed).toBe(true)
+    expect(read(root, MIGRATION_PATH)).toContain('tenant_translation_overrides')
+  })
+
+  it('reads a quoted literal key and needs no answer once the migration exists', async () => {
+    const root = skeleton()
+    writeFileSync(join(root, 'config', 'tenancy.ts'), 'export default { "enabled": true }\n')
+    await runInstaller(installer, { projectRoot: root })
+    expect(read(root, MIGRATION_PATH)).toContain('tenant_translation_overrides')
+    writeFileSync(join(root, 'config', 'tenancy.ts'), 'export default { enabled: on() }\n')
+    await expect(runInstaller(installer, { projectRoot: root })).resolves.toBeDefined()
   })
 })

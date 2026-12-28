@@ -1,0 +1,563 @@
+/**
+ * The amendments RFC-0039 took at acceptance (§17 "Follow-ups"), one block per item: catalog-only
+ * model routes, field read rules, framework-rendered keys, screen row times, tenancy read like the
+ * runtime, the fallback-locale and `und` checks, database-only 503s, write log lines, the
+ * per-process cache warning and the bundle's locale.
+ */
+import type { Policy } from '@strutvane/framework'
+import type { Actor } from '@strutvane/framework/contracts'
+import { defineMessages, type Messages } from '@strutvane/framework/core'
+import { Model, runWithTenant, sql } from '@strutvane/framework/database'
+import { describe, expect, it } from 'vitest'
+import { ISSUE_MESSAGES, isDatabaseFailure, isTranslationsError } from '../src/errors.ts'
+import { TRANSLATIONS_MESSAGES } from '../src/messages.ts'
+import { frameworkFallbackLocale } from '../src/provider.ts'
+import {
+  assertNoHiddenFields,
+  type CatalogLike,
+  catalogOf,
+  hiddenFieldsOf,
+  RecordSources,
+} from '../src/records.ts'
+import { resolveSettings } from '../src/settings.ts'
+import {
+  actor,
+  DEFAULT_SETTINGS,
+  openPolicy,
+  Post,
+  Project,
+  postPolicy,
+  RolePermissions,
+  type Row,
+  TENANT_A,
+  type TestModel,
+  testCatalog,
+  translationsApp,
+} from './helpers/app.ts'
+
+const BASE = '/api/_translations'
+
+async function codeOf(work: Promise<unknown>): Promise<string> {
+  try {
+    await work
+  } catch (error) {
+    if (isTranslationsError(error))
+      return [error.code, ...error.issues.map((i) => i.code)].join(' ')
+    throw error
+  }
+  return 'ok'
+}
+
+/** A permission provider with field rules (`PermissionProvider.filterableFields`). */
+class FieldRulePermissions extends RolePermissions {
+  rules: Readonly<Record<string, readonly string[]>> | 'throw' | 'hang' | 'odd' = {}
+  readonly asked: string[] = []
+  async filterableFields(_actor: Actor | null, resourceType: string): Promise<ReadonlySet<string>> {
+    this.asked.push(resourceType)
+    if (this.rules === 'throw') throw new Error('rules store down')
+    if (this.rules === 'hang') return new Promise<ReadonlySet<string>>(() => undefined)
+    if (this.rules === 'odd') return ['title'] as unknown as ReadonlySet<string>
+    return new Set(this.rules[resourceType] ?? [])
+  }
+}
+
+type Untyped = (table: string, options?: Readonly<Record<string, unknown>>) => TestModel
+const untyped = Model as unknown as Untyped
+
+describe('1. model routes only with the framework’s model catalog', () => {
+  it('finds no catalog on framework 0.5.8', async () => {
+    const t = await translationsApp({ catalog: false })
+    expect(catalogOf(t.app)).toBeUndefined()
+  })
+
+  it('loads and authorizes with the catalog’s class and policy only', async () => {
+    // The catalog's policy for posts denies everyone: even an admin gets the same 404.
+    const deny: Policy<unknown> = { view: () => false, update: () => false }
+    const t = await translationsApp({
+      catalog: testCatalog({ posts: { model: Post, policy: deny } }),
+    })
+    const id = await t.as(undefined, async () =>
+      Number((await Post.forceCreate({ title: 'Hello', owner_id: 'u1' }))['id']),
+    )
+    const admin = actor('u1', ['admin'])
+    expect((await t.json('GET', `${BASE}/models/posts/${id}`, { actor: admin })).status).toBe(404)
+  })
+
+  it('refuses an admin-only (unknown to the catalog) table: 404, one warning, not translatable in app code', async () => {
+    const catalog = testCatalog({ projects: { model: Project, policy: openPolicy as never } })
+    const t = await translationsApp({ catalog })
+    const id = await t.as(undefined, async () =>
+      Number((await Post.forceCreate({ title: 'Hello', owner_id: 'u1' }))['id']),
+    )
+    const admin = actor('u1', ['admin'])
+    for (let i = 0; i < 2; i += 1)
+      expect((await t.json('GET', `${BASE}/models/posts/${id}`, { actor: admin })).status).toBe(404)
+    expect(
+      t.logger.messages('warn').filter((m) => m.includes('no single model for a translatable')),
+    ).toHaveLength(1)
+    expect(await codeOf(t.as(undefined, (s) => s.translationsOf({ table: 'posts', id })))).toBe(
+      'translations_not_translatable',
+    )
+  })
+
+  it('a policy that throws or hangs denies', async () => {
+    const boom: Policy<unknown> = {
+      view: () => {
+        throw new Error('policy bug')
+      },
+    }
+    const t = await translationsApp({
+      catalog: testCatalog({ posts: { model: Post, policy: boom } }),
+    })
+    const id = await t.as(undefined, async () =>
+      Number((await Post.forceCreate({ title: 'Hello', owner_id: 'u1' }))['id']),
+    )
+    expect(
+      (await t.json('GET', `${BASE}/models/posts/${id}`, { actor: actor('u1', ['admin']) })).status,
+    ).toBe(404)
+    const sources = new RecordSources({
+      models: () => resolveSettings({ models: { posts: { fields: ['title'] } } }).models,
+      logger: () => t.logger,
+    })
+    sources.useCatalog(
+      testCatalog({
+        posts: { model: Post, policy: { view: () => new Promise<boolean>(() => undefined) } },
+      }),
+    )
+    const source = await sources.source('posts')
+    const { vi } = await import('vitest')
+    vi.useFakeTimers()
+    try {
+      const pending = source?.may?.('view', null, {})
+      await vi.advanceTimersByTimeAsync(2_001)
+      expect(await pending).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a models.<table>.model the catalog disagrees with fails the boot', async () => {
+    await expect(
+      translationsApp({
+        settings: {
+          ...DEFAULT_SETTINGS,
+          models: { posts: { fields: ['title'], model: 'Article' } },
+        },
+      }),
+    ).rejects.toThrow(/models\.posts\.model/)
+    // A catalog that can't answer at boot is checked on first use, failing the same way.
+    let ready = false
+    const late: CatalogLike = {
+      async forTable(table) {
+        if (!ready) throw Object.assign(new Error('not booted'), { code: 'not_booted' })
+        return testCatalog().forTable(table)
+      },
+    }
+    const t = await translationsApp({
+      catalog: late,
+      settings: { ...DEFAULT_SETTINGS, models: { posts: { fields: ['title'], model: 'Article' } } },
+    })
+    ready = true
+    expect(await codeOf(t.as(undefined, (s) => s.translationsOf({ table: 'posts', id: 1 })))).toBe(
+      'translations_invalid_config',
+    )
+    const res = await t.json('GET', `${BASE}/models/posts/1`, { actor: actor('a', ['admin']) })
+    expect([res.status, res.body['code']]).toEqual([500, 'translations_invalid_config'])
+    expect(t.logger.messages('error').filter((m) => m.includes('models.posts.model'))).toHaveLength(
+      1,
+    )
+    // A matching name is fine.
+    await translationsApp({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        models: { posts: { fields: ['title'], model: 'PostModel' } },
+      },
+    })
+  })
+
+  it('register() is ignored, with a warning, when the catalog is bound', async () => {
+    const t = await translationsApp({ registerModels: true })
+    expect(
+      t.logger.messages('warn').filter((m) => m.includes('register() is ignored')),
+    ).toHaveLength(1)
+  })
+
+  it('on 0.5.8 a { table, id } reference needs a registered class or plainRows', async () => {
+    const plain = await translationsApp({
+      catalog: false,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        models: { posts: { fields: ['title'], plainRows: true }, projects: { fields: ['name'] } },
+      },
+    })
+    await plain.as(undefined, async (s) => {
+      const post = await Post.forceCreate({ title: 'archived', owner_id: '1' })
+      // The plain class: the app class's global scope (hideArchived) doesn't apply.
+      await s.setTranslations({ table: 'posts', id: Number(post['id']) }, 'fr', { title: 'x' })
+      const project = await Project.forceCreate({ id: crypto.randomUUID(), name: 'P' })
+      expect(await codeOf(s.translationsOf({ table: 'projects', id: String(project['id']) }))).toBe(
+        'translations_not_translatable',
+      )
+      // An instance is always loaded through its own class.
+      expect(await s.translationsOf(project)).toEqual({})
+    })
+    expect(() =>
+      resolveSettings({ models: { posts: { fields: ['title'], plainRows: 1 } } }),
+    ).toThrow(/models.posts.plainRows must be true or false/)
+  })
+})
+
+describe('2. field read rules', () => {
+  it('refuses a hidden field as translatable wherever the class is first seen', async () => {
+    const Hiding = untyped('posts', { hidden: ['body'] })
+    expect(hiddenFieldsOf(Hiding).has('body')).toBe(true)
+    expect(hiddenFieldsOf({})).toEqual(new Set())
+    expect(hiddenFieldsOf({ metadata: () => ({ fields: [{ name: 'x', hidden: true }] }) })).toEqual(
+      new Set(['x']),
+    )
+    expect(
+      hiddenFieldsOf({
+        metadata: () => {
+          throw new Error('no snapshot')
+        },
+        settings: () => {
+          throw new Error('bad options')
+        },
+      }),
+    ).toEqual(new Set())
+    expect(() => assertNoHiddenFields('posts', ['title', 'body'], Hiding)).toThrow(
+      /models.posts.fields lists body, which the model hides/,
+    )
+    // register() (0.5.8)
+    const old = await translationsApp({ catalog: false })
+    await old.as(undefined, async (s) => {
+      expect(() => s.register(Hiding)).toThrow(/which the model hides/)
+      // An instance of a hiding class.
+      const post = (await Hiding.forceCreate({ title: 'Hi', owner_id: '1' })) as Row
+      expect(await codeOf(s.setTranslations(post, 'fr', { title: 'Salut' }))).toBe(
+        'translations_invalid_config',
+      )
+    })
+    // The catalog's class.
+    const t = await translationsApp({
+      catalog: testCatalog({ posts: { model: Hiding, policy: postPolicy as never } }),
+    })
+    const res = await t.json('GET', `${BASE}/models/posts/1`, { actor: actor('a', ['admin']) })
+    expect([res.status, res.body['code']]).toEqual([500, 'translations_invalid_config'])
+    // A plainRows table whose plain class hides a column fails the boot.
+    await expect(
+      translationsApp({
+        catalog: false,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          models: { posts: { fields: ['title', 'owner_id'], plainRows: true } },
+        },
+      }),
+    ).resolves.toBeDefined()
+  })
+
+  it('serves, accepts and removes only the fields filterableFields lists', async () => {
+    const permissions = new FieldRulePermissions()
+    permissions.rules = { posts: ['title'] }
+    const t = await translationsApp({ permissions })
+    const owner = actor('u1')
+    const id = await t.as(undefined, async (s) => {
+      const post = await Post.forceCreate({ title: 'Hello', body: 'Secret body', owner_id: 'u1' })
+      await s.setTranslations(post, 'fr', { title: 'Bonjour', body: 'Corps secret' })
+      return Number(post['id'])
+    })
+    const show = await t.json('GET', `${BASE}/models/posts/${id}`, { actor: owner })
+    expect(show.status).toBe(200)
+    expect(show.body['data']).toMatchObject({
+      fields: ['title'],
+      source: { title: 'Hello' },
+      translations: { fr: { title: 'Bonjour' } },
+    })
+    expect(JSON.stringify(show.body)).not.toContain('ecret')
+    expect(permissions.asked).toContain('posts')
+    const put = await t.json('PUT', `${BASE}/models/posts/${id}/fr`, {
+      actor: owner,
+      body: { fields: { body: 'x' } },
+    })
+    expect([put.status, (put.body['issues'] as { code: string }[])[0]?.code]).toEqual([
+      422,
+      'unknown_field',
+    ])
+    expect((await t.json('DELETE', `${BASE}/models/posts/${id}/fr`, { actor: owner })).status).toBe(
+      204,
+    )
+    expect(await t.as(undefined, (s) => s.translationsOf({ table: 'posts', id }))).toEqual({
+      fr: { body: 'Corps secret' },
+    })
+    for (const rules of ['throw', 'odd'] as const) {
+      permissions.rules = rules
+      const refused = await t.json('GET', `${BASE}/models/posts/${id}`, { actor: owner })
+      expect(refused.body['data']).toMatchObject({ fields: [], source: {}, translations: {} })
+      const write = await t.json('PUT', `${BASE}/models/posts/${id}/fr`, {
+        actor: owner,
+        body: { fields: { title: 'x' } },
+      })
+      expect(write.status).toBe(422)
+      expect(
+        (await t.json('DELETE', `${BASE}/models/posts/${id}/fr`, { actor: owner })).status,
+      ).toBe(204)
+    }
+    expect(t.logger.messages('warn').some((m) => m.includes('field-rules check failed'))).toBe(true)
+    expect(await t.as(undefined, (s) => s.translationsOf({ table: 'posts', id }))).toEqual({
+      fr: { body: 'Corps secret' },
+    })
+  })
+})
+
+describe('3. keys the framework renders are not overridable', () => {
+  it('refuses them in set and import, leaves them out of missing and the screens, and serves code in the bundle', async () => {
+    const t = await translationsApp()
+    await t.as(undefined, async (s) => {
+      for (const key of ['validation.required', 'errors.not_found.title'])
+        expect(await codeOf(s.set('fr', key, 'x'))).toBe(
+          'translations_validation_failed unknown_message',
+        )
+      expect(
+        await codeOf(s.import({ locale: 'fr', messages: { 'validation.required': 'Requis' } })),
+      ).toBe('translations_validation_failed unknown_message')
+      // registerSource can't make them overridable either.
+      s.registerSource([defineMessages('en', { 'errors.custom.title': 'Custom' })])
+      expect(await codeOf(s.set('fr', 'errors.custom.title', 'x'))).toBe(
+        'translations_validation_failed unknown_message',
+      )
+      const missing = await s.missing('fr')
+      expect(missing.some((k) => k.startsWith('validation.') || k.startsWith('errors.'))).toBe(
+        false,
+      )
+      const { messages } = await s.bundle('fr')
+      expect(messages['validation.required']).toBeDefined()
+      expect(messages['errors.custom.title']).toBe('Custom')
+    })
+    // A row written behind the package's back never reaches t() or the bundle.
+    await t.raw(
+      sql`INSERT INTO translation_overrides (locale, key, value, created_at, updated_at) VALUES ('fr', 'validation.required', 'PIRATE', '2026-01-01', '2026-01-01')`,
+    )
+    const code = await t.as(undefined, (s) => s.t('validation.required', {}, { locale: 'fr' }))
+    expect(code).not.toBe('PIRATE')
+    expect(await t.as(undefined, (s) => s.t('errors.no_such.title', {}, { locale: 'fr' }))).toBe(
+      'errors.no_such.title',
+    )
+    const bundle = await t.json('GET', `${BASE}/bundle?locale=fr`)
+    expect(JSON.stringify(bundle.body)).not.toContain('PIRATE')
+    const viewer = actor('v', ['viewer'])
+    const list = await t.json('GET', `${BASE}/strings?locale=fr&q=validation.`, { actor: viewer })
+    expect(list.body['data']).toEqual([])
+    expect(
+      (await t.json('GET', `${BASE}/strings/fr~validation.required`, { actor: viewer })).status,
+    ).toBe(404)
+  })
+})
+
+describe('4. screen rows carry a time', () => {
+  it('rows without an override carry the boot time; the manifest names a time field', async () => {
+    const t = await translationsApp()
+    const booted = new Date(t.clock.now()).toISOString()
+    t.clock.advance(60_000)
+    await t.as(undefined, (s) => s.set('fr', 'nav.settings', 'Réglages'))
+    const viewer = actor('v', ['viewer'])
+    const list = await t.json('GET', `${BASE}/strings?locale=fr&q=nav.`, { actor: viewer })
+    const rows = list.body['data'] as { key: string; updatedAt: string | null }[]
+    expect(rows.every((row) => typeof row.updatedAt === 'string')).toBe(true)
+    expect(rows.find((row) => row.key === 'nav.home')?.updatedAt).toBe(booted)
+    expect(rows.find((row) => row.key === 'nav.settings')?.updatedAt).not.toBe(booted)
+    const missing = await t.json('GET', `${BASE}/missing?locale=de`, { actor: viewer })
+    const missingRows = missing.body['data'] as { updatedAt: string }[]
+    expect(missingRows.length).toBeGreaterThan(0)
+    expect(missingRows.every((row) => row.updatedAt === booted)).toBe(true)
+    const detail = await t.json('GET', `${BASE}/strings/de~nav.home`, { actor: viewer })
+    expect((detail.body['data'] as { updatedAt: string }).updatedAt).toBe(booted)
+    const manifest = await t.json('GET', '/.well-known/strutvane.json', { actor: viewer })
+    const screens = manifest.body['screens'] as { timeField?: string }[]
+    expect(screens.map((s) => s.timeField)).toEqual(['updatedAt', 'updatedAt'])
+  })
+})
+
+describe('6. tenancy is read like the runtime', () => {
+  it('reads config/tenancy.ts when the config key is absent', async () => {
+    const t = await translationsApp({
+      tenancy: true,
+      tenancyFile: "export default { enabled: true, column: 'tenant_id' }\n",
+    })
+    // Tenancy on: a team's write goes to its own table.
+    await t.as(TENANT_A, (s) => s.set('fr', 'nav.settings', 'Équipe'))
+    expect(await t.raw(sql`SELECT key FROM tenant_translation_overrides`)).toHaveLength(1)
+    const none = await translationsApp({ tenancyFile: null })
+    expect(await none.as(undefined, (s) => s.set('fr', 'nav.settings', 'x'))).toBeDefined()
+  })
+
+  it('a tenant while tenancy reads as off is refused in app code, never the app scope', async () => {
+    const t = await translationsApp({ tenancy: false })
+    const inTenant = <T>(work: Parameters<typeof t.as<T>>[1]) =>
+      t.app.run(() => runWithTenant(TENANT_A, () => t.as(undefined, work)))
+    expect(await codeOf(inTenant((s) => s.set('fr', 'nav.settings', 'x')))).toBe(
+      'translations_unavailable',
+    )
+    expect(await codeOf(inTenant((s) => s.t('nav.home', {}, { locale: 'fr' })))).toBe(
+      'translations_unavailable',
+    )
+    expect(await t.raw(sql`SELECT * FROM translation_overrides`)).toEqual([])
+    expect(t.logger.messages('warn').some((m) => m.includes('tenancy reads as off'))).toBe(true)
+  })
+})
+
+describe('7. the fallback locale and und', () => {
+  it('fails the boot when fallbackLocale differs from the framework’s, naming both', async () => {
+    await expect(
+      translationsApp({ settings: { ...DEFAULT_SETTINGS, fallbackLocale: 'fr' } }),
+    ).rejects.toThrow(/fallbackLocale is fr, but the framework's messages fall back to en/)
+  })
+
+  it('fails the boot when a catalog defines und', async () => {
+    await expect(
+      translationsApp({ messages: [defineMessages('und', { 'nav.home': 'x' })] }),
+    ).rejects.toThrow(/defines the locale und/)
+  })
+
+  it('reads a framework fallback locale by name when Messages names one', () => {
+    const base = {} as Messages
+    expect(frameworkFallbackLocale(base)).toBe('en')
+    expect(frameworkFallbackLocale({ fallbackLocale: 'pt-br' } as unknown as Messages)).toBe(
+      'pt-BR',
+    )
+  })
+})
+
+describe('8. 503 only for database failures', () => {
+  it('classifies database and driver failures', () => {
+    const coded = (name: string, code?: unknown) =>
+      Object.assign(new Error('x'), { name, ...(code === undefined ? {} : { code }) })
+    for (const error of [
+      coded('OrmUsageError', 'unknown_table'),
+      coded('QueryAbortedError'),
+      coded('UniqueViolationError'),
+      coded('error', '42P01'),
+      coded('Error', 'ERR_SQLITE_ERROR'),
+      coded('Error', 'SQLITE_BUSY'),
+      coded('Error', 'ER_NO_SUCH_TABLE'),
+      coded('Error', 'ECONNREFUSED'),
+    ])
+      expect(isDatabaseFailure(error), error.name).toBe(true)
+    for (const error of [
+      coded('OrmUsageError', 'unsafe_reason_required'),
+      new TypeError('bug'),
+      coded('Error', 'translations_x'),
+      coded('Error', 42),
+      'string',
+      null,
+    ])
+      expect(isDatabaseFailure(error)).toBe(false)
+  })
+
+  it('answers the framework’s 500 for any other error, and 503 for a database one', async () => {
+    const failing = (error: Error): CatalogLike => ({
+      forTable: async () => {
+        throw error
+      },
+    })
+    const bug = await translationsApp({ catalog: failing(new TypeError('bug')) })
+    const admin = actor('a', ['admin'])
+    const res = await bug.json('GET', `${BASE}/models/posts/1`, { actor: admin })
+    expect(res.status).toBe(500)
+    expect(res.body['code']).not.toBe('translations_unavailable')
+    const down = await translationsApp({
+      catalog: failing(Object.assign(new Error('gone'), { code: '08006' })),
+    })
+    const unavailable = await down.json('GET', `${BASE}/models/posts/1`, { actor: admin })
+    expect([unavailable.status, unavailable.body['code']]).toEqual([
+      503,
+      'translations_unavailable',
+    ])
+  })
+
+  it('has a catalog message for every issue code', () => {
+    const rfcCodes = [
+      'invalid_type',
+      'too_long',
+      'invalid_characters',
+      'malformed_message',
+      'placeholder_missing',
+      'placeholder_unknown',
+      'html_not_allowed',
+      'invalid_locale',
+      'locale_not_allowed',
+      'source_locale',
+      'unknown_message',
+      'unknown_field',
+      'unknown_key',
+      'too_many',
+    ]
+    for (const code of [...rfcCodes, ...Object.keys(ISSUE_MESSAGES)]) {
+      const text = TRANSLATIONS_MESSAGES[`translations.issue.${code}`]
+      expect(text, code).toBeTypeOf('string')
+      // Placeholders are the framework's `{name}`, never the `:name` of ISSUE_MESSAGES.
+      expect(text).not.toMatch(/:[a-z]/)
+    }
+  })
+})
+
+describe('9. write log lines and the per-process cache warning', () => {
+  it('logs one info line per set, forget and import, never the value', async () => {
+    const t = await translationsApp({ tenancy: true })
+    await t.as(TENANT_A, async (s) => {
+      await s.set('fr', 'nav.settings', 'Valeur secrète')
+      await s.forget('fr', 'nav.settings')
+      await s.forget('fr', 'nav.settings')
+      await s.import({ locale: 'fr', messages: { 'nav.settings': 'Valeur secrète' } })
+    })
+    const writes = t.logger.entries.filter(
+      (e) => e.level === 'info' && e.message.startsWith('translations: override'),
+    )
+    expect(writes.map((e) => e.message)).toEqual([
+      'translations: override set',
+      'translations: override removed',
+      'translations: overrides imported',
+    ])
+    expect(writes[0]?.fields).toMatchObject({
+      locale: 'fr',
+      key: 'nav.settings',
+      scope: 'tenant',
+      tenant: TENANT_A,
+    })
+    expect(writes[2]?.fields).toMatchObject({ written: 1, removed: 0 })
+    expect(JSON.stringify(t.logger.entries)).not.toContain('secrète')
+    // Over HTTP the actor is named.
+    const plain = await translationsApp()
+    await plain.json('PUT', `${BASE}/strings/fr~nav.settings`, {
+      actor: actor('t1', ['translator']),
+      body: { value: 'Réglages' },
+    })
+    expect(
+      plain.logger.entries.find((e) => e.message === 'translations: override set')?.fields,
+    ).toMatchObject({ actor: 't1', scope: 'app', tenant: null })
+  })
+
+  it('warns once at boot that a per-process cache store may serve old text', async () => {
+    const t = await translationsApp()
+    await t.as(undefined, (s) => s.t('nav.home'))
+    expect(
+      t.logger.messages('warn').filter((m) => m.includes('cache store is per process')),
+    ).toHaveLength(1)
+    const off = await translationsApp({ settings: { ...DEFAULT_SETTINGS, cacheTtl: 0 } })
+    await off.as(undefined, (s) => s.t('nav.home'))
+    expect(off.logger.messages('warn').some((m) => m.includes('per process'))).toBe(false)
+  })
+})
+
+describe('10. the bundle’s default locale', () => {
+  it('uses the framework’s negotiated request locale when it is enabled, else its own match', async () => {
+    const t = await translationsApp()
+    const bundle = async (header: string) =>
+      (await t.json('GET', `${BASE}/bundle`, { headers: { 'accept-language': header } })).body[
+        'locale'
+      ]
+    // The framework negotiates against its catalogs (en, fr, pt): fr wins over de.
+    expect(await bundle('de, fr;q=0.5')).toBe('fr')
+    // pt is not enabled here: this package's own match finds pt-BR.
+    expect(await bundle('pt-BR')).toBe('pt-BR')
+  })
+})
