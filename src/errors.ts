@@ -276,6 +276,13 @@ const NETWORK_CODES: ReadonlySet<string> = new Set([
  * @example
  * if (isDatabaseFailure(error)) return problem('translations_unavailable')
  */
+/**
+ * A SQLSTATE: five characters whose first two name a class the SQL standard or PostgreSQL defines
+ * (`00`–`5x`, `F0`, `HV`, `P0`, `XX`), so a Node errno of the same length (`E2BIG`, `EPERM`) never
+ * counts as a database failure.
+ */
+const SQLSTATE = /^(?:[0-5][0-9A-Z]|F0|HV|P0|XX)[0-9A-Z]{3}$/
+
 export function isDatabaseFailure(error: unknown): boolean {
   if (!(error instanceof Error)) return false
   const code = (error as { readonly code?: unknown }).code
@@ -283,8 +290,7 @@ export function isDatabaseFailure(error: unknown): boolean {
   if (DATABASE_ERROR_NAMES.has(error.name)) return true
   if (typeof code !== 'string') return false
   return (
-    // SQLSTATE: five characters with at least one digit (never a Node errno like EPERM or EBUSY).
-    (/^[0-9A-Z]{5}$/.test(code) && /[0-9]/.test(code)) ||
+    SQLSTATE.test(code) ||
     code.startsWith('SQLITE_') ||
     code.startsWith('ERR_SQLITE') ||
     code.startsWith('ER_') ||

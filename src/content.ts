@@ -332,25 +332,29 @@ export class ContentTranslations {
     if (typeof id !== 'number' && typeof id !== 'string')
       throw new TranslationsError('translations_not_found')
     if (!RECORD_KEY.test(String(id))) throw new TranslationsError('translations_not_found')
-    const model = await this.#modelFor(ref.table, ref.model, config)
+    const { model, plain } = await this.#modelFor(ref.table, ref.model, config)
     const row = await model.query().find(id)
     if (row === undefined) throw new TranslationsError('translations_not_found')
-    return { config, id, row, view: ref.model === undefined ? row : record }
+    const view = ref.model !== undefined ? record : plain ? plainView(row, config) : row
+    return { config, id, row, view }
   }
 
-  /** The class a record is loaded with: the instance's own, else the table's source. */
+  /**
+   * The class a record is loaded with: the instance's own, else the table's source. `plain`: the
+   * generic class of `plainRows`, which knows nothing of the app class's `hidden` columns.
+   */
   async #modelFor(
     table: string,
     own: ModelClassLike | undefined,
     config: TranslatableSettings,
-  ): Promise<RowModel> {
+  ): Promise<{ readonly model: RowModel; readonly plain: boolean }> {
     if (own !== undefined) {
       this.sources.check(table, config.fields, own)
-      return asRowModel(own)
+      return { model: asRowModel(own), plain: false }
     }
     const source = await this.sources.source(table)
     if (source === undefined) throw new TranslationsError('translations_not_translatable')
-    return source.model
+    return { model: source.model, plain: source.kind === 'plain' }
   }
 
   #side(config: TranslatableSettings): RowModel {
@@ -419,6 +423,19 @@ function matchRow(
 }
 
 /** A record's columns as a fresh plain object (`toJSON()` when the model has one). */
+/**
+ * What a `plainRows` record shows: its key and the translatable fields only. The generic class
+ * can't apply the app class's `hidden` columns or accessors, so every other column is left out
+ * rather than exposed (an app that sends the view in a response would leak, for example,
+ * `internal_notes`). Apps that need the whole record pass their own instance instead.
+ */
+function plainView(row: object, config: TranslatableSettings): Record<string, unknown> {
+  const all = columnsOf(row)
+  const out: Record<string, unknown> = {}
+  for (const name of ['id', ...config.fields]) if (Object.hasOwn(all, name)) out[name] = all[name]
+  return out
+}
+
 function columnsOf(row: object): Record<string, unknown> {
   const json = (row as { readonly toJSON?: unknown }).toJSON
   const source: unknown = typeof json === 'function' ? json.call(row) : row

@@ -134,7 +134,8 @@ async function tenancyOf(
   const answer = ctx.answers['tenancy']
   if (typeof answer === 'boolean') return { on: answer, column }
   if (!exists) return { on: false, column }
-  const literal = /(?:\benabled\b|(["'])enabled\1)\s*:\s*(true|false)\s*(?:[,}\n]|$)/.exec(code)
+  // The literal must end the value: `enabled: true ? a : b` (on any line) is computed, not true.
+  const literal = /(?:\benabled\b|(["'])enabled\1)\s*:\s*(true|false)\s*(?:[,}]|$)/.exec(code)
   const written = /(?:\benabled\b|(["'])enabled\1)\s*:/.test(code)
   if (literal !== null && [...code.matchAll(/(?:\benabled\b|(["'])enabled\1)\s*:/g)].length === 1)
     return { on: literal[2] === 'true', column }

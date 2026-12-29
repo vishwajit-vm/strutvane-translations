@@ -483,7 +483,15 @@ describe('8. 503 only for database failures', () => {
         throw error
       },
     })
-    const bug = await translationsApp({ catalog: failing(new TypeError('bug')) })
+    // A bug while loading the record (here: the model's query throws a TypeError).
+    const Broken = Object.assign(Object.create(Post) as object, {
+      query: () => {
+        throw new TypeError('bug')
+      },
+    })
+    const bug = await translationsApp({
+      catalog: testCatalog({ posts: { model: Broken as never, policy: openPolicy as never } }),
+    })
     const admin = actor('a', ['admin'])
     const res = await bug.json('GET', `${BASE}/models/posts/1`, { actor: admin })
     expect(res.status).toBe(500)
@@ -664,8 +672,10 @@ describe('security review regressions', () => {
   })
 
   it('does not treat a Node errno code as a database failure', () => {
-    for (const code of ['EPERM', 'EBUSY', 'EACCES'])
-      expect(isDatabaseFailure(Object.assign(new Error('x'), { code }))).toBe(false)
+    for (const code of ['EPERM', 'EBUSY', 'EACCES', 'E2BIG', 'EXDEV', 'ENOENT', 'ERR_X'])
+      expect(isDatabaseFailure(Object.assign(new Error('x'), { code })), code).toBe(false)
+    for (const code of ['42P01', '23505', '08006', '0A000', '57014', 'XX000', 'HV000', 'P0001'])
+      expect(isDatabaseFailure(Object.assign(new Error('x'), { code })), code).toBe(true)
   })
 
   it('warns at boot when auth’s role wildcards reach the translation permissions', async () => {
@@ -937,6 +947,56 @@ describe('security review regressions', () => {
       runWithTenant(TENANT_A.toUpperCase(), async () => (await handlers.record(ctx)).status),
     )
     expect(entered).toBe(404)
+  })
+
+  it('shows only the key and the listed fields of a plainRows record, whatever its columns', async () => {
+    const t = await translationsApp({
+      catalog: false,
+      settings: { ...DEFAULT_SETTINGS, models: { posts: { fields: ['title'], plainRows: true } } },
+    })
+    await t.as(undefined, async (s) => {
+      const post = await Post.forceCreate({
+        title: 'Hello',
+        body: 'Internal notes',
+        owner_id: 'u9',
+      })
+      const id = Number(post['id'])
+      await s.setTranslations({ table: 'posts', id }, 'fr', { title: 'Bonjour' })
+      const views = [
+        await s.translate({ table: 'posts', id }, { locale: 'fr' }),
+        ...(await s.withTranslations([{ table: 'posts', id }], { locale: 'fr' })),
+      ]
+      for (const view of views) {
+        expect(view).toEqual({ id, title: 'Bonjour' })
+        expect(JSON.stringify(view)).not.toMatch(/Internal|u9|views|deleted_at/)
+      }
+      // The app's own instance keeps its own (complete) view.
+      expect(await s.translate(post, { locale: 'fr' })).toMatchObject({
+        title: 'Bonjour',
+        body: 'Internal notes',
+      })
+    })
+  })
+
+  it('answers the uniform 404 when the model catalog fails for a configured table', async () => {
+    const failing: CatalogLike = {
+      async forTable(table) {
+        if (table === 'posts') throw new Error('catalog not built yet')
+        return undefined
+      },
+    }
+    const t = await translationsApp({ catalog: failing })
+    const admin = actor('a', ['admin'])
+    const configured = await t.call('GET', `${BASE}/models/posts/1`, { actor: admin })
+    const unlisted = await t.call('GET', `${BASE}/models/users/1`, { actor: admin })
+    expect([configured.status, await configured.text()]).toEqual([
+      unlisted.status,
+      await unlisted.text(),
+    ])
+    expect(configured.status).toBe(404)
+    expect(t.logger.messages('error').some((m) => m.includes('the model catalog failed'))).toBe(
+      true,
+    )
   })
 
   it('logs a tenant-while-tenancy-off refusal at most once a minute', async () => {

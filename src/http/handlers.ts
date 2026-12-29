@@ -224,10 +224,20 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
     try {
       return await service.content.sources.source(table)
     } catch (error) {
-      if (!isTranslationsError(error) || error.code !== 'translations_invalid_config') throw error
-      options.logger.error('translations: a translatable table is misconfigured; refused', {
+      if (isTranslationsError(error) && error.code === 'translations_invalid_config') {
+        options.logger.error('translations: a translatable table is misconfigured; refused', {
+          table,
+          detail: error.message,
+        })
+        return undefined
+      }
+      // A database failure stays a 503 (RFC §7.3). Any other failure of the lookup (the catalog
+      // not ready, an ambiguous model, a bug): the same 404 as an unlisted table, so a 500 never
+      // tells a caller which tables are configured.
+      if (isDatabaseFailure(error)) throw error
+      options.logger.error('translations: the model catalog failed for a translatable table', {
         table,
-        detail: error.message,
+        error: errorName(error),
       })
       return undefined
     }

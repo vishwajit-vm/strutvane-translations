@@ -386,6 +386,11 @@ describe('installer: tenancy it can not read', () => {
     ['computed', "export default { enabled: process.env.TEAMS === 'on', column: 'tenant_id' }\n"],
     ['missing', "export default { column: 'tenant_id' }\n"],
     ['twice', 'export default { enabled: false, other: { enabled: true } }\n'],
+    [
+      'ternary',
+      "export default {\n  enabled: true\n    ? process.env.TEAMS === 'on'\n    : false,\n}\n",
+    ],
+    ['operator', "export default { enabled: true && process.env.TEAMS === 'on' }\n"],
   ])('refuses a %s enabled without --tenancy / --no-tenancy, changing nothing', async (_, file) => {
     const root = skeleton()
     writeFileSync(join(root, 'config', 'tenancy.ts'), file)
@@ -405,7 +410,10 @@ describe('installer: tenancy it can not read', () => {
 
   it('reads a quoted literal key and needs no answer once the migration exists', async () => {
     const root = skeleton()
-    writeFileSync(join(root, 'config', 'tenancy.ts'), 'export default { "enabled": true }\n')
+    writeFileSync(
+      join(root, 'config', 'tenancy.ts'),
+      'export default {\n  column: \'tenant_id\',\n  "enabled": true\n}\n',
+    )
     await runInstaller(installer, { projectRoot: root })
     expect(read(root, MIGRATION_PATH)).toContain('tenant_translation_overrides')
     writeFileSync(join(root, 'config', 'tenancy.ts'), 'export default { enabled: on() }\n')
