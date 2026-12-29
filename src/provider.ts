@@ -6,7 +6,8 @@
  *
  * - **Container tokens:** its own `TranslationServiceToken` (what `translations()` returns);
  *   `MessagesToken`, `PermissionProviderToken`, `ScreenRegistryToken`, `CacheManagerToken`,
- *   `DatabaseConnectionToken`, `LoggerToken`, `ClockToken` from the framework, and
+ *   `DatabaseConnectionToken`, `LoggerToken`, `ClockToken`, `ResourceCatalogToken` (the resource
+ *   name field rules are asked for) from the framework, and
  *   `ModelCatalogToken` when the framework has it (0.6+, read by name).
  * - **Messages:** its screen labels and problem texts (`app.addMessages`).
  * - **HTTP:** the JSON API (`app.addRoutes`, `api` group) and two screens.
@@ -49,6 +50,7 @@ import {
   type Messages,
   MessagesToken,
   PermissionProviderToken,
+  ResourceCatalogToken,
   ScreenRegistryToken,
 } from '@strutvane/framework/core'
 import * as database from '@strutvane/framework/database'
@@ -82,7 +84,7 @@ export class TranslationsServiceProvider extends ServiceProvider {
   #settings: TranslationsSettings | undefined
   #sources: RecordSources | undefined
   /** Tenancy as the runtime reads it, resolved at boot (before: the `tenancy` config key). */
-  #tenancy: boolean | undefined
+  #tenancy: Tenancy | undefined
   /** When the app booted (epoch ms): the `updatedAt` of screen rows nobody changed. */
   #bootedAt = 0
 
@@ -97,7 +99,7 @@ export class TranslationsServiceProvider extends ServiceProvider {
       repository.has(CONFIG_KEY) ? repository.get(CONFIG_KEY) : undefined,
     )
     this.#settings = settings
-    const tenancy = (): boolean => this.#tenancy ?? tenancyFromConfig(app)
+    const tenancy = (): boolean => (this.#tenancy ?? tenancyFromConfig(app)).on
     const container = app.container
     const logger = () => app.make(LoggerToken).child({ module: 'translations' })
     const sources = new RecordSources({ models: () => settings.models, logger })
@@ -121,7 +123,7 @@ export class TranslationsServiceProvider extends ServiceProvider {
           now: () => app.make(ClockToken).now(),
           bootedAt: () => this.#bootedAt,
         }),
-        new ContentTranslations(settings, sources),
+        new ContentTranslations(settings, sources, { tenancy }),
       )
     })
     app.addMessages(TRANSLATIONS_MESSAGES_EN)
@@ -136,6 +138,8 @@ export class TranslationsServiceProvider extends ServiceProvider {
               : undefined,
           logger: logger(),
           tenancy,
+          resources: () =>
+            container.has(ResourceCatalogToken) ? container.make(ResourceCatalogToken) : undefined,
         })
         return handlers
       }
@@ -170,6 +174,7 @@ export class TranslationsServiceProvider extends ServiceProvider {
       service: () => app.make(TranslationServiceToken),
       now: () => app.make(ClockToken).now(),
       run: (work) => app.run(work),
+      tenancy: () => this.#tenancy ?? tenancyFromConfig(app),
     }))
       app.addCommand(command)
   }
@@ -195,7 +200,7 @@ export class TranslationsServiceProvider extends ServiceProvider {
           },
         )
     }
-    for (const table of tenancy ? [OVERRIDES_TABLE, TENANT_OVERRIDES_TABLE] : [OVERRIDES_TABLE])
+    for (const table of tenancy.on ? [OVERRIDES_TABLE, TENANT_OVERRIDES_TABLE] : [OVERRIDES_TABLE])
       if (columnsOf(table) === undefined)
         logger.warn(
           'translations: an override table is not in the schema; strings come from code',
@@ -210,11 +215,18 @@ export class TranslationsServiceProvider extends ServiceProvider {
           table: model.table,
           hint: 'Create it in a migration and run node strut migrate, or remove it from config/translations.ts.',
         })
-      if (columnsOf(model.sideTable) === undefined)
+      const side = columnsOf(model.sideTable)
+      if (side === undefined)
         logger.warn('translations: a side table is not in the schema', {
           table: model.table,
           sideTable: model.sideTable,
           hint: `Run node strut translations:table ${model.table}, then node strut migrate.`,
+        })
+      else if (tenancy.on && ![...side.values()].some((column) => column.tenant === true))
+        logger.error('translations: a side table has no tenant column in a tenancy app; refused', {
+          table: model.table,
+          sideTable: model.sideTable,
+          hint: `Drop it in a migration and run node strut translations:table ${model.table} again, then node strut migrate.`,
         })
     }
     const container = app.container
@@ -347,10 +359,26 @@ function checkMessages(messages: Messages, fallbackLocale: string): void {
     })
 }
 
+/**
+ * Whether the app uses tenancy, and its tenant column (the framework's default `tenant_id` unless
+ * the app names another).
+ *
+ * @example
+ * const tenancy: Tenancy = { on: true, column: 'tenant_id' }
+ */
+export interface Tenancy {
+  readonly on: boolean
+  readonly column: string
+}
+
+/** The framework's default tenant column (`t.tenant()` with no name). */
+const DEFAULT_TENANT_COLUMN = 'tenant_id'
+const COLUMN_NAME = /^[a-z][a-z0-9_]{0,62}$/
+
 /** Tenancy from the `tenancy` config key alone (before boot resolves it like the runtime). */
-function tenancyFromConfig(app: Application): boolean {
+function tenancyFromConfig(app: Application): Tenancy {
   const repository = app.configRepository
-  return enabledIn(repository.has('tenancy') ? repository.get('tenancy') : undefined)
+  return tenancyIn(repository.has('tenancy') ? repository.get('tenancy') : undefined)
 }
 
 /**
@@ -358,29 +386,34 @@ function tenancyFromConfig(app: Application): boolean {
  * `tenantColumn()` when it exports one (0.6+); else the `tenancy` config key, else the default
  * export of `config/tenancy.ts`, saying `enabled: true`.
  */
-async function readTenancy(app: Application): Promise<boolean> {
+async function readTenancy(app: Application): Promise<Tenancy> {
   const reader: unknown = Reflect.get(database, 'tenantColumn')
   if (typeof reader === 'function') {
     try {
       const column: unknown = reader()
-      return typeof column === 'string' && column !== ''
+      return typeof column === 'string' && COLUMN_NAME.test(column)
+        ? { on: true, column }
+        : { on: false, column: DEFAULT_TENANT_COLUMN }
     } catch {
       // Not known yet (a script without configureOrm): read the config like 0.5.8 below.
     }
   }
   const repository = app.configRepository
-  if (repository.has('tenancy')) return enabledIn(repository.get('tenancy'))
+  if (repository.has('tenancy')) return tenancyIn(repository.get('tenancy'))
   const file = join(app.basePath, 'config', 'tenancy.ts')
-  if (!existsSync(file)) return false
+  if (!existsSync(file)) return { on: false, column: DEFAULT_TENANT_COLUMN }
   // Exactly the runtime's reading (framework `configureTenancy`): the module's default export.
   const loaded = (await import(pathToFileURL(file).href)) as { readonly default?: unknown }
-  return enabledIn(loaded.default)
+  return tenancyIn(loaded.default)
 }
 
-function enabledIn(setting: unknown): boolean {
-  return (
-    typeof setting === 'object' &&
-    setting !== null &&
-    (setting as { readonly enabled?: unknown }).enabled === true
-  )
+/** `{ enabled: true, column? }` as the framework's `configureTenancy` reads it. */
+function tenancyIn(setting: unknown): Tenancy {
+  if (typeof setting !== 'object' || setting === null)
+    return { on: false, column: DEFAULT_TENANT_COLUMN }
+  const { enabled, column } = setting as { readonly enabled?: unknown; readonly column?: unknown }
+  return {
+    on: enabled === true,
+    column: typeof column === 'string' && COLUMN_NAME.test(column) ? column : DEFAULT_TENANT_COLUMN,
+  }
 }

@@ -18,9 +18,15 @@
  *
  * @module
  */
-import type { Actor, Permission, PermissionProvider } from '@strutvane/framework/contracts'
+import type {
+  Actor,
+  Permission,
+  PermissionProvider,
+  ResourceCatalog,
+} from '@strutvane/framework/contracts'
 import { currentTenant } from '@strutvane/framework/database'
 import { errorName, TranslationsError } from './errors.ts'
+import { resourceTypeOf } from './names.ts'
 import type { ScopeName } from './strings.ts'
 import { CHECK_TIMEOUT_MS, withTimeout } from './timeout.ts'
 
@@ -53,6 +59,11 @@ export interface AccessOptions {
   /** The app's permission provider, or `undefined` when none is bound (every check fails). */
   readonly permissions: () => PermissionProvider | undefined
   readonly logger: { warn(message: string, fields?: Readonly<Record<string, unknown>>): void }
+  /**
+   * The framework's resource catalog (`ResourceCatalogToken`), when bound: it confirms the
+   * resource name field rules are asked for.
+   */
+  readonly resources?: () => ResourceCatalog | undefined
 }
 
 /**
@@ -91,11 +102,18 @@ export async function allowed(
 
 /**
  * The listed fields of `table` that `actor` may read through the model routes: the intersection
- * with `PermissionProvider.filterableFields(actor, table)` when the provider implements it (the
- * framework's rule for the readable fields of a resource), else every listed field. A provider
- * that throws, takes longer than {@link PERMISSION_TIMEOUT_MS} or answers anything but a set
- * allows no field (fail closed). No provider bound: every listed field (the record's policy
- * already decided who sees the record).
+ * with `PermissionProvider.filterableFields(actor, type)` when the provider implements it (the
+ * framework's rule for the readable fields of a resource), else every listed field.
+ *
+ * `type` is the resource name the framework's CRUD API passes for the same table (`post` for
+ * `posts`, {@link resourceTypeOf}), so the app's field rules for a resource govern its
+ * translations too; asking with the table name would match no rule (or a provider's default).
+ *
+ * Fail closed, serving no field: a provider that throws, takes longer than
+ * {@link PERMISSION_TIMEOUT_MS} or answers anything but a set; and a resource catalog that does
+ * not describe `type` as this table (an ambiguous name such as `people` / `persons`, or a drift
+ * between this package's inflector and the framework's). No provider bound: every listed field
+ * (the record's policy already decided who sees the record).
  *
  * @example
  * await readableFields(options, actor, 'posts', ['title', 'body']) // Set { 'title' }
@@ -109,9 +127,13 @@ export async function readableFields(
   const provider = options.permissions()
   const listed = provider?.filterableFields
   if (provider === undefined || typeof listed !== 'function') return new Set(fields)
+  const type = resourceTypeOf(table)
   try {
+    const catalog = options.resources?.()
+    if (catalog !== undefined && catalog.describe(type)?.table !== table)
+      throw new TypeError('the resource catalog does not describe this table under its name')
     const answer: unknown = await withTimeout(
-      () => listed.call(provider, actor, table),
+      () => listed.call(provider, actor, type),
       PERMISSION_TIMEOUT_MS,
     )
     if (!(answer instanceof Set)) throw new TypeError('filterableFields answered no set')
@@ -119,6 +141,7 @@ export async function readableFields(
   } catch (error) {
     options.logger.warn('translations: a field-rules check failed; no field is served', {
       table,
+      resource: type,
       error: errorName(error),
     })
     return new Set()

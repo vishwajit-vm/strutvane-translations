@@ -8,6 +8,9 @@
  *   its global scopes and connection apply, and a record that can't be loaded is
  *   `translations_not_found`. The side table is tenant-scoped in a tenancy app (ORM scope, RLS,
  *   composite foreign keys), so a translation can never be attached to another team's record.
+ *   That holds for a global parent too (`countries`): each team translates shared rows for itself.
+ *   A side table without a tenant column in a tenancy app is refused (`translations_invalid_config`)
+ *   rather than used, because one team's write would change what every team reads (RFC §3.2).
  * - **Reads keep the caller's view:** `translate(post)` overlays the translated fields on
  *   `post.toJSON()`, so the class's `hidden` columns and the caller's `setVisible()` still apply.
  * - **Reads fall back** along `L` → `base(L)` → the column (the column is the fallback locale).
@@ -20,7 +23,14 @@ import type { ValidationIssue } from '@strutvane/framework/contracts'
 import { baseLanguage } from '@strutvane/framework/core'
 import { invalid, issue, isUniqueViolation, MAX_ISSUES, TranslationsError } from './errors.ts'
 import { RECORD_KEY, TABLE_NAME } from './names.ts'
-import { asRowModel, type ModelClassLike, type Row, type RowModel, rowModel } from './orm.ts'
+import {
+  asRowModel,
+  type ModelClassLike,
+  type Row,
+  type RowModel,
+  rowModel,
+  columnsOf as schemaColumnsOf,
+} from './orm.ts'
 import type { RecordSources } from './records.ts'
 import { isPlainObject, type TranslatableSettings, type TranslationsSettings } from './settings.ts'
 import { canonicalOrUndefined, checkLocale, checkText } from './validate.ts'
@@ -52,10 +62,19 @@ export class ContentTranslations {
   readonly #settings: TranslationsSettings
   /** Where `{ table, id }` references are loaded from (`src/records.ts`). */
   readonly sources: RecordSources
+  readonly #tenancy: () => boolean
 
-  constructor(settings: TranslationsSettings, sources: RecordSources) {
+  /**
+   * @param options.tenancy Whether the app uses tenancy, read like the runtime (default: off).
+   */
+  constructor(
+    settings: TranslationsSettings,
+    sources: RecordSources,
+    options: { readonly tenancy?: () => boolean } = {},
+  ) {
     this.#settings = settings
     this.sources = sources
+    this.#tenancy = options.tenancy ?? (() => false)
   }
 
   /**
@@ -335,6 +354,14 @@ export class ContentTranslations {
   }
 
   #side(config: TranslatableSettings): RowModel {
+    if (this.#tenancy()) {
+      const columns = schemaColumnsOf(config.sideTable)
+      if (columns !== undefined && ![...columns.values()].some((column) => column.tenant === true))
+        throw new TranslationsError('translations_invalid_config', {
+          message: `${config.sideTable} has no tenant column, but the app uses tenancy: one team's translations would reach every team.`,
+          hint: `Drop ${config.sideTable} in a migration and run node strut translations:table ${config.table} again (it writes a per-tenant side table), then node strut migrate.`,
+        })
+    }
     return rowModel(config.sideTable)
   }
 

@@ -3,7 +3,8 @@
  *
  * - `translations:table <table>` writes the side-table migration of a translatable table, the way
  *   `queue:table` writes the queue tables: it reads the app's schema snapshot for the parent's key
- *   type and tenant column, never overwrites a file, and does nothing when a
+ *   type and tenant column (in a tenancy app the side table is per tenant, a global parent's
+ *   too), never overwrites a file, and does nothing when a
  *   `create_<side>_table` migration already exists. It refuses a side table that already exists
  *   in the schema without that migration (an app table of the same name) and, for a configured
  *   table, a listed field that is not a `string` or `text` column.
@@ -47,6 +48,8 @@ export interface CommandOptions {
   readonly now: () => number
   /** Runs `work` inside the app's scope (its connection and schema). */
   readonly run: <T>(work: () => Promise<T>) => Promise<T>
+  /** Whether the app uses tenancy, and its tenant column, read like the runtime. */
+  readonly tenancy: () => { readonly on: boolean; readonly column: string }
 }
 
 /**
@@ -114,11 +117,15 @@ function tableCommand(options: CommandOptions): AnyCommand {
             'translations:table',
           )
       }
-      // The side table follows its parent: tenant-scoped exactly when the parent has a tenant
-      // column (then RLS and the composite foreign key apply), whatever the install decided.
-      const tenantColumn = [...facts.parent.entries()].find(
+      // In a tenancy app every side table is per tenant (RFC §3.2), even for a global parent
+      // (`countries`): a global side table would let any team with `update` on a shared row change
+      // what every team reads. The parent's own tenant column wins (the builder then makes the
+      // foreign key composite); a global parent gets the app's column and a plain foreign key.
+      const parentTenant = [...facts.parent.entries()].find(
         ([, column]) => column.tenant === true,
       )?.[0]
+      const tenancy = options.tenancy()
+      const tenantColumn = parentTenant ?? (tenancy.on ? tenancy.column : undefined)
       const folder = join(options.basePath, 'database', 'migrations')
       await mkdir(folder, { recursive: true })
       const suffix = `_create_${side.table}_table.ts`

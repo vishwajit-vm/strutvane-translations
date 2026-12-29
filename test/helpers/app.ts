@@ -5,8 +5,9 @@
  * the framework's real migration sandbox and run with its real migrator (so the tenant variant
  * gets composite foreign keys and, on PostgreSQL, the ADR-0007 row-level-security policies).
  *
- * Tables: `posts` (integer ids, soft deletes, tenant), `projects` (UUID ids, tenant), each with
- * its side table. Code catalogs: {@link APP_MESSAGES}.
+ * Tables: `posts` (integer ids, soft deletes, tenant), `projects` (UUID ids, tenant) and
+ * `countries` (integer ids, global even with tenancy), each with its side table (per tenant
+ * whenever tenancy is on, the global parent's too). Code catalogs: {@link APP_MESSAGES}.
  */
 import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -252,6 +253,9 @@ export const Post: TestModel = (() => {
 /** `projects` (UUID ids). */
 export const Project: TestModel = untyped('projects')
 
+/** `countries`: a global table (shared by every tenant). */
+export const Country: TestModel = untyped('countries')
+
 function has(user: AuthUser | null, role: string): boolean {
   return user !== null && (user as Actor).roles.includes(role)
 }
@@ -313,8 +317,17 @@ ${tenancy ? '      t.tenant()\n' : ''}      t.string('title')
       t.uuid('id').primary()
 ${tenancy ? '      t.tenant()\n' : ''}      t.string('name')
     })
+    schema.create(
+      'countries',
+      (t) => {
+        t.id()
+        t.string('name')
+      },
+      { global: true },
+    )
   },
   down(schema) {
+    schema.dropIfExists('countries')
     schema.dropIfExists('projects')
     schema.dropIfExists('posts')
   },
@@ -322,11 +335,16 @@ ${tenancy ? '      t.tenant()\n' : ''}      t.string('name')
 `
 
 type Replay = Awaited<ReturnType<typeof replayInSandbox>>
-const replays = new Map<boolean, Promise<Replay>>()
+const replays = new Map<string, Promise<Replay>>()
 
-/** The replayed migrations for a variant (the sandbox runs once per variant per file). */
-function replayFor(tenancy: boolean): Promise<Replay> {
-  let found = replays.get(tenancy)
+/**
+ * The replayed migrations for a variant (the sandbox runs once per variant per file).
+ * `globalSides`: the countries side table is created `{ global: true }` without a tenant column
+ * (a hand-written or pre-tenancy setup the package must refuse in a tenancy app).
+ */
+function replayFor(tenancy: boolean, globalSides = false): Promise<Replay> {
+  const variant = `${tenancy}:${globalSides}`
+  let found = replays.get(variant)
   if (found === undefined) {
     found = (async () => {
       const dir = mkdtempSync(join(tmpdir(), 'translations-migrations-'))
@@ -340,12 +358,23 @@ function replayFor(tenancy: boolean): Promise<Replay> {
           foreignKey: 'project_id',
           keyKind: 'uuid',
         },
+        {
+          table: 'countries',
+          sideTable: 'country_translations',
+          foreignKey: 'country_id',
+          keyKind: 'id',
+        },
       ] as const
-      for (const [index, spec] of sides.entries())
+      for (const [index, spec] of sides.entries()) {
+        const global = globalSides && spec.table === 'countries'
+        const source = sideTableMigrationSource({ ...spec, tenancy: tenancy && !global })
         writeFileSync(
           join(dir, `2026_12_29_00000${index}_create_${spec.sideTable}_table.ts`),
-          sideTableMigrationSource({ ...spec, tenancy }),
+          global
+            ? source.replace('{ internal: true }', '{ global: true, internal: true }')
+            : source,
         )
+      }
       try {
         // 60 s instead of the default 10 s: on a loaded machine the sandbox child alone can take
         // longer than 10 s to start.
@@ -354,7 +383,7 @@ function replayFor(tenancy: boolean): Promise<Replay> {
         rmSync(dir, { recursive: true, force: true })
       }
     })()
-    replays.set(tenancy, found)
+    replays.set(variant, found)
   }
   return found
 }
@@ -393,6 +422,8 @@ export interface TranslationsAppOptions {
    * runtime's second source), or `null` for neither.
    */
   readonly tenancyFile?: string | null
+  /** The countries side table is global (no tenant column) even with tenancy. */
+  readonly globalSideTables?: boolean
   /** More code catalogs the app loads. */
   readonly messages?: readonly MessageCatalog[]
 }
@@ -453,7 +484,7 @@ export async function translationsApp(
     mkdirSync(join(basePath, 'config'), { recursive: true })
     writeFileSync(join(basePath, 'config', 'tenancy.ts'), options.tenancyFile)
   }
-  const replay = await replayFor(tenancy)
+  const replay = await replayFor(tenancy, options.globalSideTables === true)
   const connection =
     engine === 'sqlite'
       ? new Connection(sqliteDriver(':memory:'))

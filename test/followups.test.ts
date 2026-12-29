@@ -6,11 +6,13 @@
  */
 import type { Policy } from '@strutvane/framework'
 import type { Actor } from '@strutvane/framework/contracts'
-import { defineMessages, type Messages } from '@strutvane/framework/core'
+import { defineMessages, type Messages, ResourceCatalogToken } from '@strutvane/framework/core'
 import { Model, runWithTenant, sql } from '@strutvane/framework/database'
 import { describe, expect, it } from 'vitest'
 import { ISSUE_MESSAGES, isDatabaseFailure, isTranslationsError } from '../src/errors.ts'
+import { createHandlers } from '../src/http/handlers.ts'
 import { TRANSLATIONS_MESSAGES } from '../src/messages.ts'
+import { resourceTypeOf } from '../src/names.ts'
 import { frameworkFallbackLocale } from '../src/provider.ts'
 import {
   assertNoHiddenFields,
@@ -20,8 +22,10 @@ import {
   RecordSources,
 } from '../src/records.ts'
 import { resolveSettings } from '../src/settings.ts'
+import { TranslationServiceToken } from '../src/tokens.ts'
 import {
   actor,
+  Country,
   DEFAULT_SETTINGS,
   openPolicy,
   Post,
@@ -30,6 +34,7 @@ import {
   RolePermissions,
   type Row,
   TENANT_A,
+  TENANT_B,
   type TestModel,
   testCatalog,
   translationsApp,
@@ -60,6 +65,9 @@ class FieldRulePermissions extends RolePermissions {
     return new Set(this.rules[resourceType] ?? [])
   }
 }
+
+type TranslationServiceLike = Parameters<Parameters<TranslationsAppT['as']>[1]>[0]
+type TranslationsAppT = Awaited<ReturnType<typeof translationsApp>>
 
 type Untyped = (table: string, options?: Readonly<Record<string, unknown>>) => TestModel
 const untyped = Model as unknown as Untyped
@@ -273,7 +281,8 @@ describe('2. field read rules', () => {
 
   it('serves, accepts and removes only the fields filterableFields lists', async () => {
     const permissions = new FieldRulePermissions()
-    permissions.rules = { posts: ['title'] }
+    // Keyed by the resource name the framework's CRUD API uses (`post`), not the table.
+    permissions.rules = { post: ['title'] }
     const t = await translationsApp({ permissions })
     const owner = actor('u1')
     const id = await t.as(undefined, async (s) => {
@@ -289,7 +298,7 @@ describe('2. field read rules', () => {
       translations: { fr: { title: 'Bonjour' } },
     })
     expect(JSON.stringify(show.body)).not.toContain('ecret')
-    expect(permissions.asked).toContain('posts')
+    expect(permissions.asked).toEqual(['post'])
     const put = await t.json('PUT', `${BASE}/models/posts/${id}/fr`, {
       actor: owner,
       body: { fields: { body: 'x' } },
@@ -742,6 +751,192 @@ describe('security review regressions', () => {
     expect([...answers][0]).toMatch(/^404 .*translations_not_found/)
     // Nothing was written for any hidden record.
     expect(await t.raw(sql`SELECT * FROM post_translations`)).toEqual([])
+  })
+
+  it('keeps each team’s translations of a shared (global) row to itself, under RLS', async () => {
+    const t = await translationsApp({
+      tenancy: true,
+      engine: 'pglite',
+      runtimeRole: true,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        models: { ...(DEFAULT_SETTINGS['models'] as object), countries: { fields: ['name'] } },
+      },
+      catalog: testCatalog({
+        posts: { model: Post, policy: postPolicy as never },
+        countries: { model: Country, policy: openPolicy as never },
+      }),
+    })
+    const id = await t.as(undefined, async () =>
+      Number((await Country.forceCreate({ name: 'Germany' }))['id']),
+    )
+    const a = actor('a1', [], TENANT_A)
+    const b = actor('b1', [], TENANT_B)
+    const put = await t.json('PUT', `${BASE}/models/countries/${id}/fr`, {
+      actor: a,
+      body: { fields: { name: 'Allemagne' } },
+    })
+    expect(put.status).toBe(200)
+    const seenByA = await t.json('GET', `${BASE}/models/countries/${id}`, { actor: a })
+    expect(seenByA.body['data']).toMatchObject({ translations: { fr: { name: 'Allemagne' } } })
+    const seenByB = await t.json('GET', `${BASE}/models/countries/${id}`, { actor: b })
+    expect(seenByB.status).toBe(200)
+    expect(seenByB.body['data']).toMatchObject({ translations: {} })
+    expect(
+      await t.as(TENANT_B, (s) => s.translate({ table: 'countries', id }, { locale: 'fr' })),
+    ).toMatchObject({ name: 'Germany' })
+    // B's own translation lives next to A's, each under its tenant.
+    await t.json('PUT', `${BASE}/models/countries/${id}/fr`, {
+      actor: b,
+      body: { fields: { name: 'L’Allemagne' } },
+    })
+    expect(
+      await t.as(TENANT_A, (s) => s.translate({ table: 'countries', id }, { locale: 'fr' })),
+    ).toMatchObject({ name: 'Allemagne' })
+    // Outside any tenant the framework refuses the side table (fail closed), never a global row.
+    await expect(
+      t.as(undefined, (s) => s.setTranslations({ table: 'countries', id }, 'fr', { name: 'x' })),
+    ).rejects.toThrow(/no tenant is active/)
+  })
+
+  it('refuses a side table without a tenant column in a tenancy app (boot error, service, HTTP)', async () => {
+    const t = await translationsApp({
+      tenancy: true,
+      globalSideTables: true,
+      settings: { ...DEFAULT_SETTINGS, models: { countries: { fields: ['name'] } } },
+      catalog: testCatalog({ countries: { model: Country, policy: openPolicy as never } }),
+    })
+    expect(
+      t.logger.messages('error').filter((m) => m.includes('has no tenant column')),
+    ).toHaveLength(1)
+    const id = await t.as(undefined, async () =>
+      Number((await Country.forceCreate({ name: 'Germany' }))['id']),
+    )
+    const ref = { table: 'countries', id }
+    const works: readonly ((s: TranslationServiceLike) => Promise<unknown>)[] = [
+      (s: TranslationServiceLike) => s.setTranslations(ref, 'fr', { name: 'Allemagne' }),
+      (s: TranslationServiceLike) => s.translationsOf(ref),
+      (s: TranslationServiceLike) => s.translate(ref, { locale: 'fr' }),
+      (s: TranslationServiceLike) => s.forgetTranslations(ref, 'fr'),
+    ]
+    for (const work of works)
+      expect(await codeOf(t.as(TENANT_A, work))).toBe('translations_invalid_config')
+    const put = await t.json('PUT', `${BASE}/models/countries/${id}/fr`, {
+      actor: actor('a1', [], TENANT_A),
+      body: { fields: { name: 'Allemagne' } },
+    })
+    expect(put.status).toBe(500)
+    expect(await t.raw(sql`SELECT * FROM country_translations`)).toEqual([])
+  })
+
+  it('asks field rules under the framework’s resource name, the one the CRUD API uses', async () => {
+    // A provider that allows every field of a resource it has no rule for: asked with the table
+    // name it would serve the field the app restricts under `post`.
+    class Lenient extends RolePermissions {
+      readonly asked: string[] = []
+      async filterableFields(_actor: Actor | null, type: string): Promise<ReadonlySet<string>> {
+        this.asked.push(type)
+        return new Set(type === 'post' ? ['title'] : ['title', 'body', 'name'])
+      }
+    }
+    const permissions = new Lenient()
+    const t = await translationsApp({ permissions })
+    const owner = actor('u1')
+    const id = await t.as(undefined, async (s) => {
+      const post = await Post.forceCreate({ title: 'Hello', body: 'Secret body', owner_id: 'u1' })
+      await s.setTranslations(post, 'fr', { body: 'Corps secret' })
+      return Number(post['id'])
+    })
+    const show = await t.json('GET', `${BASE}/models/posts/${id}`, { actor: owner })
+    expect(show.body['data']).toMatchObject({ fields: ['title'] })
+    expect(JSON.stringify(show.body)).not.toContain('ecret')
+    const write = await t.json('PUT', `${BASE}/models/posts/${id}/fr`, {
+      actor: owner,
+      body: { fields: { body: 'x' } },
+    })
+    expect(write.status).toBe(422)
+    expect(permissions.asked).toEqual(['post', 'post'])
+  })
+
+  it('serves no field when the framework’s resource catalog names the table differently', async () => {
+    const permissions = new FieldRulePermissions()
+    permissions.rules = { post: ['title', 'body'] }
+    const t = await translationsApp({ permissions })
+    const id = await t.as(undefined, async () =>
+      Number((await Post.forceCreate({ title: 'Hello', owner_id: 'u1' }))['id']),
+    )
+    for (const describe of [
+      () => undefined, // ambiguous (people / persons) or unknown: admins only in the framework
+      () => ({ type: 'post', table: 'blog_posts', columns: [] }),
+    ]) {
+      t.app.container.value(ResourceCatalogToken, { describe } as never)
+      const res = await t.json('GET', `${BASE}/models/posts/${id}`, { actor: actor('u1') })
+      expect(res.body['data']).toMatchObject({ fields: [], source: {} })
+    }
+    expect(permissions.asked).toEqual([])
+    expect(t.logger.messages('warn').some((m) => m.includes('field-rules check failed'))).toBe(true)
+  })
+
+  it('names resources exactly like the framework (its own catalog agrees)', async () => {
+    const t = await translationsApp()
+    const catalog = t.app.make(ResourceCatalogToken)
+    for (const table of ['posts', 'projects', 'countries'])
+      expect(catalog.describe(resourceTypeOf(table))?.table, table).toBe(table)
+    expect(
+      [
+        'blog_posts',
+        'people',
+        'statuses',
+        'categories',
+        'boxes',
+        'buses',
+        'media',
+        'addresses',
+        'news',
+        'invoice_lines',
+        'glass',
+      ].map(resourceTypeOf),
+    ).toEqual([
+      'blogPost',
+      'person',
+      'status',
+      'category',
+      'box',
+      'bus',
+      'media',
+      'address',
+      'news',
+      'invoiceLine',
+      'glass',
+    ])
+  })
+
+  it('refuses a tenant request the database layer is not in, never reading it as the app scope', async () => {
+    // Framework and package disagreeing about tenancy: the package reads it as on, but the
+    // request's tenant was never entered (or another one was).
+    const t = await translationsApp()
+    const handlers = createHandlers({
+      service: t.app.make(TranslationServiceToken),
+      permissions: () => t.permissions ?? undefined,
+      logger: t.logger,
+      tenancy: () => true,
+    })
+    const platform = actor('admin', ['admin'])
+    const ctx = { tenant: { id: TENANT_A }, user: platform, param: () => '' } as never
+    const routes = [handlers.strings, handlers.record, handlers.setRecord, handlers.bundle]
+    const statuses = async (): Promise<number[]> =>
+      Promise.all(routes.map(async (route) => (await route(ctx)).status))
+    // No tenant entered, and another tenant entered: refused before anything else.
+    expect(await t.app.run(statuses)).toEqual([503, 503, 503, 503])
+    expect(await t.app.run(() => runWithTenant(TENANT_B, statuses))).toEqual([503, 503, 503, 503])
+    expect(
+      t.logger.messages('warn').filter((m) => m.includes('the database layer is not in')),
+    ).toHaveLength(1)
+    // The same tenant entered (any letter case): past the guard (here: no table, so 404).
+    const entered = await t.app.run(() =>
+      runWithTenant(TENANT_A.toUpperCase(), async () => (await handlers.record(ctx)).status),
+    )
+    expect(entered).toBe(404)
   })
 
   it('logs a tenant-while-tenancy-off refusal at most once a minute', async () => {

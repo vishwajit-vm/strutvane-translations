@@ -126,6 +126,57 @@ export function tableSingular(table: string): string {
   return table.endsWith('s') ? table.slice(0, -1) : table
 }
 
+const IRREGULAR_SINGULARS: ReadonlyMap<string, string> = new Map([
+  ['people', 'person'],
+  ['children', 'child'],
+  ['men', 'man'],
+  ['women', 'woman'],
+  ['mice', 'mouse'],
+  ['data', 'datum'],
+])
+const UNCOUNTABLE: ReadonlySet<string> = new Set([
+  'equipment',
+  'information',
+  'media',
+  'news',
+  'series',
+  'species',
+])
+
+function singularWord(word: string): string {
+  if (UNCOUNTABLE.has(word)) return word
+  const irregular = IRREGULAR_SINGULARS.get(word)
+  if (irregular !== undefined) return irregular
+  if (word.endsWith('ies')) return `${word.slice(0, -3)}y`
+  if (/(x|z|ch|sh|ss|[^aeiou]us)es$/.test(word)) return word.slice(0, -2)
+  if (word.endsWith('s') && !word.endsWith('ss') && !word.endsWith('us')) return word.slice(0, -1)
+  return word
+}
+
+/**
+ * The resource name the framework's permissions use for a table: `post` in `post.update`, the
+ * camelCase singular (`blog_posts` → `blogPost`, `people` → `person`). It is what the framework's
+ * CRUD API passes to `PermissionProvider.filterableFields`, so field rules written for a resource
+ * apply to its translations too. A copy of the framework's internal inflector (RFC §11 gap 9);
+ * the access check confirms it against the framework's `ResourceCatalog` and serves no field when
+ * the two disagree, so a drift in this copy fails closed.
+ *
+ * @example
+ * resourceTypeOf('invoice_lines') // 'invoiceLine'
+ */
+export function resourceTypeOf(table: string): string {
+  const words = table.split('_')
+  const last = words.pop() ?? ''
+  return [...words, singularWord(last)]
+    .filter((word) => word !== '')
+    .map((word, index) =>
+      index === 0
+        ? `${word.charAt(0).toLowerCase()}${word.slice(1)}`
+        : `${word.charAt(0).toUpperCase()}${word.slice(1)}`,
+    )
+    .join('')
+}
+
 /**
  * The default side table and its key for a translatable table.
  *

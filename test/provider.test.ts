@@ -189,7 +189,7 @@ describe('provider', () => {
 })
 
 /** The side tables the helper migrates, left out of the snapshot: "not created yet". */
-const SIDE_TABLES = ['post_translations', 'project_translations']
+const SIDE_TABLES = ['post_translations', 'project_translations', 'country_translations']
 
 describe('translations:table', () => {
   it('writes the side table once, with the parent key type and tenancy', async () => {
@@ -267,6 +267,49 @@ describe('translations:table', () => {
     expect(
       readFileSync(join(plain.basePath, 'database', 'migrations', global.data.file), 'utf8'),
     ).not.toContain('t.tenant()')
+  })
+
+  it('gives a global parent a per-tenant side table in a tenancy app, with a plain foreign key', async () => {
+    const fx = await translationsApp({ tenancy: true, hiddenTables: SIDE_TABLES })
+    const { out } = output()
+    const result = (await command(fx, 'translations:table').run({
+      args: { table: 'countries' },
+      flags: {},
+      out,
+    })) as { data: { file: string } }
+    const source = readFileSync(
+      join(fx.basePath, 'database', 'migrations', result.data.file),
+      'utf8',
+    )
+    expect(source).toContain('t.tenant()')
+    expect(source).toContain("t.foreignId('country_id').constrained('countries')")
+    // Without tenancy the same table stays global.
+    const plain = await translationsApp({ hiddenTables: SIDE_TABLES })
+    const global = (await command(plain, 'translations:table').run({
+      args: { table: 'countries' },
+      flags: {},
+      out,
+    })) as { data: { file: string } }
+    expect(
+      readFileSync(join(plain.basePath, 'database', 'migrations', global.data.file), 'utf8'),
+    ).not.toContain('t.tenant(')
+  })
+
+  it('uses the app’s tenant column from config/tenancy.ts for a global parent', async () => {
+    const fx = await translationsApp({
+      tenancy: true,
+      hiddenTables: SIDE_TABLES,
+      tenancyFile: "export default { enabled: true, column: 'team_id' }\n",
+    })
+    const { out } = output()
+    const result = (await command(fx, 'translations:table').run({
+      args: { table: 'countries' },
+      flags: {},
+      out,
+    })) as { data: { file: string } }
+    expect(
+      readFileSync(join(fx.basePath, 'database', 'migrations', result.data.file), 'utf8'),
+    ).toContain("t.tenant('team_id')")
   })
 
   it('refuses bad, internal and unknown tables', async () => {

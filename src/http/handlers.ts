@@ -40,6 +40,7 @@
 import type { HttpContext } from '@strutvane/framework'
 import type { Actor, Logger, Permission } from '@strutvane/framework/contracts'
 import { negotiateLocale } from '@strutvane/framework/core'
+import { currentTenant } from '@strutvane/framework/database'
 import { type AccessOptions, allowed, readableFields, scopeOf } from '../access.ts'
 import {
   errorName,
@@ -124,20 +125,34 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
   }
 
   /**
-   * A request that carries a tenant while tenancy reads as off: refused and logged, never served
-   * as the app scope (the tenant's admin would change text for every team).
+   * A request whose tenant the package can't honour: refused and logged, never served as the app
+   * scope (the tenant's admin would change text for every team). Two cases:
+   * - the request has a tenant while tenancy reads as off;
+   * - tenancy is on and the request has a tenant, but the database layer is not in that tenant
+   *   (`currentTenant()` missing or another one): the framework and this package disagree about
+   *   tenancy, and the scope rules below would otherwise read the request as a platform one.
    */
   let warnedAt = Number.NEGATIVE_INFINITY
   const tenantWithoutTenancy = (ctx: HttpContext): Response | undefined => {
-    if (options.tenancy() || ctx.tenant === undefined) return undefined
+    const requested = ctx.tenant?.id
+    if (requested === undefined) return undefined
+    if (options.tenancy()) {
+      const active = currentTenant()
+      if (active !== undefined && active.toLowerCase() === String(requested).toLowerCase())
+        return undefined
+    }
     // At most one line a minute: the public bundle route would otherwise let anyone flood the log.
     const now = performance.now()
     if (now - warnedAt >= 60_000) {
       warnedAt = now
       options.logger.warn(
-        'translations: a request has a tenant but tenancy reads as off; refused',
+        options.tenancy()
+          ? 'translations: a request has a tenant the database layer is not in; refused'
+          : 'translations: a request has a tenant but tenancy reads as off; refused',
         {
-          hint: 'Turn tenancy on in config/tenancy.ts (enabled: true), or stop resolving a tenant.',
+          hint: options.tenancy()
+            ? 'Check that config/tenancy.ts and the framework agree that tenancy is on (enabled: true, the tenant column).'
+            : 'Turn tenancy on in config/tenancy.ts (enabled: true), or stop resolving a tenant.',
         },
       )
     }
