@@ -68,12 +68,12 @@ sortByTranslation(rows, 'title', { locale: 'fr' })
 await whereTranslation(Post.query(), 'title', { startsWith: 'Bon' }, { locale: 'fr' }).get()
 ```
 
-The model's own column holds the source language; the side table never stores it. A listed field the model marks `hidden` stops the boot: a hidden column is never served as translatable.
+The model's own column holds the source language; the side table never stores it. A listed field the model marks `hidden` stops the boot: a hidden column is never served as translatable. In a tenancy app every side table is per team, a shared (global) table's too: each team translates `countries` for itself, and no team's text reaches another.
 
 How a `{ table, id }` reference is loaded:
 
 - **Framework with the model catalog (0.6+):** through the framework's class for the table, so its global scopes apply. A `models.<table>.model` the catalog disagrees with stops the boot.
-- **Framework 0.5.8:** register the class in a provider's `boot()` with `translations().register(Post)` (deprecated: ignored, with a warning, once the catalog is bound), or set `models.<table>.plainRows: true` to read plain rows without your class's scopes. `sortByTranslation` is `@experimental` (sorted in memory, at most 1,000 records).
+- **Framework 0.5.8:** register the class in a provider's `boot()` with `translations().register(Post)` (deprecated: ignored, with a warning, once the catalog is bound), or set `models.<table>.plainRows: true` to read plain rows without your class's scopes (a plain-row record read by reference then shows only its `id` and the listed fields; pass your own instance for the whole record). `sortByTranslation` is `@experimental` (sorted in memory, at most 1,000 records).
 
 ## HTTP API (under `/api/_translations`)
 
@@ -87,7 +87,7 @@ How a `{ table, id }` reference is loaded:
 
 The scope comes from the request: a team request reads and writes that team's overrides, a platform request the app's. A request with a tenant while tenancy reads as off is refused (`503`), never served the app's overrides.
 
-**Model routes** are served only when the framework's model catalog is bound (0.6+); on 0.5.8 they answer `404` and the boot logs one warning (app code still works through the service). Only a literal `true` from the policy allows. An unlisted or admin-only table, a malformed id, and a missing, trashed, foreign or hidden record all answer the same `404`. When your permission provider implements `filterableFields`, or the policy `readableFields`, the routes serve and accept only those fields.
+**Model routes** are served only when the framework's model catalog is bound (0.6+); on 0.5.8 they answer `404` and the boot logs one warning (app code still works through the service). Only a literal `true` from the policy allows. An unlisted or admin-only table, a malformed id, and a missing, trashed, foreign or hidden record all answer the same `404`. When your permission provider implements `filterableFields`, or the policy `readableFields`, the routes serve and accept only those fields. Field rules are asked under the framework's resource name (`post` for `posts`), the one its CRUD API uses, so one rule covers both.
 
 **Per-locale grants.** Each check passes `{ locale, scope }` as the permission context (an import names the locale in its body), so a provider can let a translator edit French only. That needs a permission provider that reads `context`: `@strutvane/auth`'s does not yet, so with auth the grant covers every locale.
 
