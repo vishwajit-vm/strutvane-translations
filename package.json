@@ -1,0 +1,169 @@
+{
+  "name": "@strutvane/translations",
+  "version": "0.0.0",
+  "description": "Database-backed UI strings and translatable model content for Strutvane apps, like spatie/laravel-translation-loader and laravel-translatable: per-locale and per-team overrides over the code catalogs, validated placeholders, a cached locale bundle with ETag, JSON import/export, a missing-key report and per-model translation tables with a fallback chain.",
+  "keywords": [
+    "strutvane",
+    "translations",
+    "i18n",
+    "localization",
+    "translatable",
+    "laravel-translatable"
+  ],
+  "homepage": "https://github.com/vishwajit-vm/strutvane-translations#readme",
+  "bugs": {
+    "url": "https://github.com/vishwajit-vm/strutvane-translations/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vishwajit-vm/strutvane-translations.git"
+  },
+  "license": "MIT",
+  "author": "Vishwajit Mall",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    },
+    "./provider": {
+      "types": "./dist/provider.d.mts",
+      "default": "./dist/provider.mjs"
+    },
+    "./installer": {
+      "types": "./dist/installer.d.mts",
+      "default": "./dist/installer.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.3"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "npm",
+      "version": ">=11.19.0",
+      "onFail": "error"
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "build": "tsdown",
+    "ci": "biome check . && tsc --noEmit && vitest run --coverage && tsdown",
+    "changeset": "changeset",
+    "version-packages": "changeset version",
+    "release": "changeset publish",
+    "test:perf": "vitest run --config vitest.perf.config.ts"
+  },
+  "peerDependencies": {
+    "@strutvane/framework": "^0.5.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.7",
+    "@changesets/cli": "3.0.3",
+    "@electric-sql/pglite": "0.5.16",
+    "@strutvane/framework": "0.5.8",
+    "@types/node": "24.19.2",
+    "@vitest/coverage-v8": "5.1.0",
+    "fast-check": "4.10.2",
+    "tsdown": "0.23.7",
+    "typescript": "6.0.3",
+    "vitest": "5.1.0"
+  },
+  "strutvane": {
+    "manifestVersion": 1,
+    "id": "translations",
+    "displayName": "Translations",
+    "description": "Edit UI strings per language and per team, and translate model fields, without a deploy",
+    "category": "data",
+    "tags": [
+      "translations",
+      "i18n",
+      "localization"
+    ],
+    "kind": "package",
+    "docs": "https://github.com/vishwajit-vm/strutvane-translations#readme",
+    "framework": "^0.5.0",
+    "compat": "^0.5.0",
+    "installer": "./dist/installer.mjs",
+    "installs": {
+      "config": [
+        "config/translations.ts"
+      ],
+      "env": [],
+      "migrations": [
+        "create_translation_overrides_table"
+      ],
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/api/_translations/bundle"
+        },
+        {
+          "method": "GET",
+          "path": "/api/_translations/strings"
+        },
+        {
+          "method": "GET",
+          "path": "/api/_translations/strings/{ref}"
+        },
+        {
+          "method": "PUT",
+          "path": "/api/_translations/strings/{ref}"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/_translations/strings/{ref}"
+        },
+        {
+          "method": "GET",
+          "path": "/api/_translations/missing"
+        },
+        {
+          "method": "GET",
+          "path": "/api/_translations/export"
+        },
+        {
+          "method": "POST",
+          "path": "/api/_translations/import"
+        },
+        {
+          "method": "GET",
+          "path": "/api/_translations/models/{table}/{id}"
+        },
+        {
+          "method": "PUT",
+          "path": "/api/_translations/models/{table}/{id}/{locale}"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/_translations/models/{table}/{id}/{locale}"
+        }
+      ],
+      "providers": [
+        "@strutvane/translations/provider"
+      ]
+    }
+  },
+  "allowScripts": {
+    "esbuild@0.18.20": true,
+    "esbuild@0.25.12": true,
+    "esbuild@0.28.2": true,
+    "fsevents@2.3.3": false
+  }
+}
