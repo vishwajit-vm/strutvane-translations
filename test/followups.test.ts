@@ -674,6 +674,76 @@ describe('security review regressions', () => {
     )
   })
 
+  it('answers one identical 404 for every hidden record, on every method (no enumeration oracle)', async () => {
+    // A policy that answers truthy values other than a literal `true` must deny like `false`.
+    const truthy: Policy<unknown> = {
+      view: (_user, row) => {
+        const title = (row as Row)['title']
+        if (title === 'one') return 1 as unknown as boolean
+        if (title === 'str') return 'true' as unknown as boolean
+        if (title === 'obj') return {} as unknown as boolean
+        return (row as Row)['owner_id'] === 'u1'
+      },
+      update: () => true,
+    }
+    const t = await translationsApp({
+      catalog: testCatalog({ posts: { model: Post, policy: truthy } }),
+    })
+    const ids = await t.as(undefined, async () => {
+      const make = async (title: string, owner: string) =>
+        Number((await Post.forceCreate({ title, owner_id: owner }))['id'])
+      const trashed = await make('gone', 'u1')
+      await t.raw(sql`UPDATE posts SET deleted_at = CURRENT_TIMESTAMP WHERE id = ${trashed}`)
+      return {
+        mine: await make('mine', 'u1'),
+        other: await make('theirs', 'u2'),
+        one: await make('one', 'u1'),
+        str: await make('str', 'u1'),
+        obj: await make('obj', 'u1'),
+        trashed,
+      }
+    })
+    const owner = actor('u1')
+    // The caller's own record is reachable, so the 404s below are about the record, not the caller.
+    expect((await t.json('GET', `${BASE}/models/posts/${ids.mine}`, { actor: owner })).status).toBe(
+      200,
+    )
+    const hidden = [
+      `posts/${ids.other}`,
+      `posts/${ids.one}`,
+      `posts/${ids.str}`,
+      `posts/${ids.obj}`,
+      `posts/${ids.trashed}`,
+      'posts/999999',
+      'posts/-1',
+      'posts/1e3',
+      'projects/1', // configured, but not in this catalog (an admin-only table)
+      'users/1', // not configured
+      'translation_overrides/1', // the package's own table
+    ]
+    const answers = new Set<string>()
+    for (const path of hidden) {
+      const requests = [
+        t.call('GET', `${BASE}/models/${path}`, { actor: owner }),
+        t.call('PUT', `${BASE}/models/${path}/fr`, {
+          actor: owner,
+          body: { fields: { title: 'x' } },
+        }),
+        t.call('DELETE', `${BASE}/models/${path}/fr`, { actor: owner }),
+      ]
+      for (const response of await Promise.all(requests)) {
+        const headers = ['content-type', 'cache-control']
+          .map((h) => `${h}=${response.headers.get(h) ?? ''}`)
+          .join(';')
+        answers.add(`${response.status} ${headers} ${await response.text()}`)
+      }
+    }
+    expect([...answers]).toHaveLength(1)
+    expect([...answers][0]).toMatch(/^404 .*translations_not_found/)
+    // Nothing was written for any hidden record.
+    expect(await t.raw(sql`SELECT * FROM post_translations`)).toEqual([])
+  })
+
   it('logs a tenant-while-tenancy-off refusal at most once a minute', async () => {
     const t = await translationsApp({ tenancy: false })
     const bound = actor('s2', ['translator'], TENANT_A)

@@ -2,7 +2,7 @@
 
 Database-backed UI strings and translatable model content for [Strutvane](https://github.com/vishwajit-vm/strutvane) apps, in the spirit of `spatie/laravel-translation-loader` and `spatie/laravel-translatable`.
 
-> **Status: 0.1 in development** (not on npm yet). Design: hub [RFC-0039](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0039-translations.md) (draft).
+> **Status: 0.1 in development** (not on npm yet). Design: hub [RFC-0039](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0039-translations.md) (accepted). Needs `@strutvane/framework` 0.5; PostgreSQL or SQLite (MySQL and MariaDB are [not supported in 0.1](#databases)).
 
 - **UI string overrides** per locale, app-wide and per team, merged over the code catalogs (RFC-0003), cached, with a missing-key report and flat-JSON import/export.
 - **Translated model fields** in one side table per model (`post_translations`), with a fallback chain (`pt-BR` → `pt` → the column), batch loading, filtering and sorting by the translation.
@@ -17,7 +17,9 @@ node strut install:translations   # config/translations.ts, the override migrati
 node strut migrate
 ```
 
-List your languages in `config/translations.ts`, and grant `translations.view` / `translations.update` in your app's permission provider (nobody may edit strings until it says so).
+List your languages in `config/translations.ts`, and grant `translations.view` / `translations.update` in your app's permission provider (nobody may edit strings until it says so). `fallbackLocale` must be the framework's message fallback locale (the boot says so if not).
+
+With `@strutvane/auth` installed, the installer adds `translations` to `wildcardExclude` in `config/auth.ts`, so a role's `*` never grants string editing (an app-wide override changes text for every team): grant the two permissions by name. It refuses to run, changing nothing, when the app already declares one of its tables, or when `config/tenancy.ts` computes `enabled` (answer with `--tenancy` or `--no-tenancy`).
 
 ## UI strings
 
@@ -30,6 +32,8 @@ await translations().missing('pt-BR')
 ```
 
 A lookup in `pt-BR` reads, in order: the team's and the app's `pt-BR` override, then `pt`, then the code catalogs if they translate the key, then the fallback-locale overrides, then the code. A more specific locale always wins, so an English override never hides a Portuguese translation in code.
+
+Only keys the code catalogs define can be overridden (`unknown_message` otherwise). Keys the framework itself puts into responses (validation issue codes such as `required`, and `errors.*`) are not overridable in 0.1, so they read the same in the bundle and in every server `Problem`: reword them in `lang/<locale>/*.ts`.
 
 Every value is validated before it is stored: the framework's message syntax, the same placeholders as the source string, no control or bidi characters, and no HTML unless the key is listed under `html` (then only `<b> <strong> <i> <em> <code> <br>`, without attributes). **Translated text is data, not markup**: render it escaped (`escapeHtml`, re-exported here, or your UI framework's text binding).
 
@@ -64,7 +68,12 @@ sortByTranslation(rows, 'title', { locale: 'fr' })
 await whereTranslation(Post.query(), 'title', { startsWith: 'Bon' }, { locale: 'fr' }).get()
 ```
 
-The model's own column holds the source language; the side table never stores it. Register your model classes in a provider's `boot()` (`translations().register(Post)`): records then load through your class, so its global scopes apply, and the HTTP model routes serve only registered tables.
+The model's own column holds the source language; the side table never stores it. A listed field the model marks `hidden` stops the boot: a hidden column is never served as translatable.
+
+How a `{ table, id }` reference is loaded:
+
+- **Framework with the model catalog (0.6+):** through the framework's class for the table, so its global scopes apply. A `models.<table>.model` the catalog disagrees with stops the boot.
+- **Framework 0.5.8:** register the class in a provider's `boot()` with `translations().register(Post)` (deprecated: ignored, with a warning, once the catalog is bound), or set `models.<table>.plainRows: true` to read plain rows without your class's scopes. `sortByTranslation` is `@experimental` (sorted in memory, at most 1,000 records).
 
 ## HTTP API (under `/api/_translations`)
 
@@ -73,10 +82,45 @@ The model's own column holds the source language; the side table never stores it
 | `GET /bundle?locale=` | nothing while `bundle.public` (default), else a signed-in user |
 | `GET /strings`, `/strings/{locale~key}`, `/missing`, `/export` | `translations.view` |
 | `PUT`/`DELETE /strings/{locale~key}`, `POST /import` | `translations.update` |
-| `GET /models/{table}/{id}` | `view` on the record (its model's policy); only tables whose class you registered with `translations().register(Post)` |
+| `GET /models/{table}/{id}` | `view` on the record under the policy the framework's model catalog names for the table (framework 0.6+) |
 | `PUT`/`DELETE /models/{table}/{id}/{locale}` | `view` and `update` on the record |
 
-The scope comes from the request: a team request reads and writes that team's overrides, a platform request the app's.
+The scope comes from the request: a team request reads and writes that team's overrides, a platform request the app's. A request with a tenant while tenancy reads as off is refused (`503`), never served the app's overrides.
+
+**Model routes** are served only when the framework's model catalog is bound (0.6+); on 0.5.8 they answer `404` and the boot logs one warning (app code still works through the service). Only a literal `true` from the policy allows. An unlisted or admin-only table, a malformed id, and a missing, trashed, foreign or hidden record all answer the same `404`. When your permission provider implements `filterableFields`, or the policy `readableFields`, the routes serve and accept only those fields.
+
+**Per-locale grants.** Each check passes `{ locale, scope }` as the permission context (an import names the locale in its body), so a provider can let a translator edit French only. That needs a permission provider that reads `context`: `@strutvane/auth`'s does not yet, so with auth the grant covers every locale.
+
+`503 translations_unavailable` means a database failure or a missing table (run `node strut migrate`); every other error is the framework's `500`. Each `set`, `forget` and `import` logs one info line (scope, tenant, actor, locale, and the key or the number written; never the text). With a per-process cache store (memory, file) the boot warns that other servers may show old text for up to `cacheTtl` seconds.
+
+## UI strings in the browser (`@strutvane/ui`)
+
+The bundle's default locale is the framework's negotiated request locale when you list it, else the best `Accept-Language` match. ui's own `ui.*` strings are not in the server's catalogs; to make them overridable, register them as a source in a provider's `boot()` (app code only, never an add-on):
+
+```ts
+import { defineMessages } from '@strutvane/framework/core'
+import { translations } from '@strutvane/translations'
+import { defaultMessages } from '@strutvane/ui/core'
+
+const uiKeys = Object.fromEntries(Object.entries(defaultMessages).filter(([key]) => key.startsWith('ui.')))
+translations().registerSource([defineMessages('en', uiKeys)])
+```
+
+Only `ui.*`: ui's other keys are the framework's validation codes, which are not overridable. ui never calls this package; the app loads the bundle and hands it to ui's registry:
+
+```ts
+import { mergeRegistry } from '@strutvane/ui/core'
+import { defaultRegistry } from '@strutvane/ui/react'
+
+const { messages } = await (await fetch('/api/_translations/bundle', { credentials: 'same-origin' })).json()
+const registry = mergeRegistry(defaultRegistry, { messages })
+```
+
+ui renders the subset of message syntax it supports.
+
+## Databases
+
+PostgreSQL (with row-level security for team overrides) and SQLite are tested. **MySQL and MariaDB are not supported in 0.1**: their default collations compare `key`, `locale` and `field` case- and accent-insensitively, so two keys that differ only in case could collide in a unique index or read each other's text. Support comes with a CI run on MySQL 8.4 and binary collation on those columns.
 
 ## Development
 
