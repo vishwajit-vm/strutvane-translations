@@ -1,6 +1,6 @@
 {
   "name": "@strutvane/translations",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Database-backed UI strings and translatable model content for Strutvane apps, like spatie/laravel-translation-loader and laravel-translatable: per-locale and per-team overrides over the code catalogs, validated placeholders, a cached locale bundle with ETag, JSON import/export, a missing-key report and per-model translation tables with a fallback chain.",
   "keywords": [
     "strutvane",
