@@ -2,7 +2,7 @@
 
 Database-backed UI strings and translatable model content for [Strutvane](https://github.com/vishwajit-vm/strutvane) apps, in the spirit of `spatie/laravel-translation-loader` and `spatie/laravel-translatable`.
 
-> **Status: 0.1 in development** (not on npm yet). Design: hub [RFC-0039](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0039-translations.md) (accepted). Needs `@strutvane/framework` 0.5; PostgreSQL or SQLite (MySQL and MariaDB are [not supported in 0.1](#databases)).
+> **Status: 0.1 in development** (not on npm yet). Design: hub [RFC-0039](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0039-translations.md) (accepted). Needs `@strutvane/framework` 0.5 or 0.6; PostgreSQL or SQLite (MySQL and MariaDB are [not supported in 0.1](#databases)).
 
 - **UI string overrides** per locale, app-wide and per team, merged over the code catalogs (RFC-0003), cached, with a missing-key report and flat-JSON import/export.
 - **Translated model fields** in one side table per model (`post_translations`), with a fallback chain (`pt-BR` → `pt` → the column), batch loading, filtering and sorting by the translation.
