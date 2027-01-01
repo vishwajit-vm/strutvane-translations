@@ -9,7 +9,8 @@
  *   `DatabaseConnectionToken`, `LoggerToken`, `ClockToken`, `ResourceCatalogToken` (the resource
  *   name field rules are asked for) from the framework, and
  *   `ModelCatalogToken` when the framework has it (0.6+, read by name).
- * - **Messages:** its screen labels and problem texts (`app.addMessages`).
+ * - **Messages:** its screen labels and problem texts (`app.addMessages`), and an empty catalog
+ *   per listed locale, so the framework negotiates every listed locale (#14).
  * - **HTTP:** the JSON API (`app.addRoutes`, `api` group) and two screens.
  * - **Console:** `translations:table`, `:import`, `:export`, `:missing`.
  *
@@ -46,7 +47,9 @@ import type { Logger } from '@strutvane/framework/contracts'
 import {
   ClockToken,
   canonicalLocale,
+  defineMessages,
   LoggerToken,
+  type MessageCatalog,
   type Messages,
   MessagesToken,
   PermissionProviderToken,
@@ -126,7 +129,7 @@ export class TranslationsServiceProvider extends ServiceProvider {
         new ContentTranslations(settings, sources, { tenancy }),
       )
     })
-    app.addMessages(TRANSLATIONS_MESSAGES_EN)
+    app.addMessages(TRANSLATIONS_MESSAGES_EN, ...negotiableLocales(settings))
     if (settings.routes) {
       let handlers: TranslationsHandlers | undefined
       const ready = (): TranslationsHandlers => {
@@ -336,6 +339,28 @@ function perProcess(store: CacheStore): boolean {
 export function frameworkFallbackLocale(messages: Messages): string {
   const own: unknown = Reflect.get(messages, 'fallbackLocale')
   return typeof own === 'string' ? (canonicalLocale(own) ?? own) : 'en'
+}
+
+/**
+ * An empty catalog for each listed locale, so the framework negotiates it (#14).
+ *
+ * **Why.** The framework picks the request locale from `Accept-Language` only among the locales
+ * its message catalogs define (`Messages.locales()`). A language listed in `config/translations.ts`
+ * whose translations live only in the database (no `lang/hi/` in the app, which is the point of
+ * translating without a deploy) was therefore never the request locale: `Accept-Language: hi`
+ * got English everywhere, overrides included. An empty package catalog adds the locale to that
+ * list and nothing else: packages' catalogs only fill keys the app and the framework don't define,
+ * and an empty one defines none, so every lookup still falls back exactly as before.
+ *
+ * `und` is skipped: this package reserves it (the key list is `missingKeys('und')`).
+ *
+ * @example
+ * app.addMessages(...negotiableLocales(settings)) // locales() now includes 'hi'
+ */
+export function negotiableLocales(settings: TranslationsSettings): readonly MessageCatalog[] {
+  return settings.locales
+    .filter((locale) => locale !== NO_LOCALE)
+    .map((locale) => defineMessages(locale, {}))
 }
 
 /**

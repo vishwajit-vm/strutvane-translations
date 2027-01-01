@@ -322,8 +322,10 @@ export function createHandlers(options: HandlerOptions): TranslationsHandlers {
 
   /**
    * The bundle's locale when the query names none: the framework's negotiated request locale when
-   * it is enabled here, else this package's `Accept-Language` match against `locales` (gap 2: the
-   * framework negotiates against its catalogs' locales, not this list).
+   * it is enabled here, else this package's `Accept-Language` match against `locales`. The
+   * framework negotiates against its catalogs' locales (gap 2); the provider adds every listed
+   * locale to them (#14), so the second branch only runs when the framework picked a code
+   * catalog's locale this list doesn't enable (`pt` while `pt-BR` is listed).
    */
   const bundleLocale = (ctx: HttpContext): string => {
     const negotiated = canonicalOrUndefined(ctx.state.locale)

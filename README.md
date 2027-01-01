@@ -2,7 +2,7 @@
 
 Database-backed UI strings and translatable model content for [Strutvane](https://github.com/vishwajit-vm/strutvane) apps, in the spirit of `spatie/laravel-translation-loader` and `spatie/laravel-translatable`.
 
-> **Status: 0.1 in development** (not on npm yet). Design: hub [RFC-0039](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0039-translations.md) (accepted). Needs `@strutvane/framework` 0.5 or 0.6; PostgreSQL or SQLite (MySQL and MariaDB are [not supported in 0.1](#databases)).
+> **Status: 0.1 on npm** (`npm install @strutvane/translations`). Design: hub [RFC-0039](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0039-translations.md) (accepted). Needs `@strutvane/framework` 0.5 or 0.6; PostgreSQL or SQLite (MySQL and MariaDB are [not supported in 0.1](#databases)).
 
 - **UI string overrides** per locale, app-wide and per team, merged over the code catalogs (RFC-0003), cached, with a missing-key report and flat-JSON import/export.
 - **Translated model fields** in one side table per model (`post_translations`), with a fallback chain (`pt-BR` → `pt` → the column), batch loading, filtering and sorting by the translation.
@@ -32,6 +32,8 @@ await translations().missing('pt-BR')
 ```
 
 A lookup in `pt-BR` reads, in order: the team's and the app's `pt-BR` override, then `pt`, then the code catalogs if they translate the key, then the fallback-locale overrides, then the code. A more specific locale always wins, so an English override never hides a Portuguese translation in code.
+
+**A language needs no code catalog.** Every language listed in `locales` joins the framework's `Accept-Language` negotiation (the provider registers an empty catalog for each), so with `locales: ['en', 'hi']` and no `lang/hi/`, a request with `Accept-Language: hi` has the request locale `hi`, and the bundle's default and `translations().t()` serve the Hindi overrides. What the framework and other packages render on the server (a `Problem`, a package's own reply text) still comes from the code catalogs and falls back to `fallbackLocale`: the framework has no override layer yet (strutvane-framework#99). To translate those replies, add `lang/hi/*.ts`.
 
 Only keys the code catalogs define can be overridden (`unknown_message` otherwise). Keys the framework itself puts into responses (validation issue codes such as `required`, and `errors.*`) are not overridable in 0.1, so they read the same in the bundle and in every server `Problem`: reword them in `lang/<locale>/*.ts`.
 
@@ -95,7 +97,7 @@ The scope comes from the request: a team request reads and writes that team's ov
 
 ## UI strings in the browser (`@strutvane/ui`)
 
-The bundle's default locale is the framework's negotiated request locale when you list it, else the best `Accept-Language` match. ui's own `ui.*` strings are not in the server's catalogs; to make them overridable, register them as a source in a provider's `boot()` (app code only, never an add-on):
+The bundle's default locale is the framework's negotiated request locale when you list it (every listed locale is negotiated, see "A language needs no code catalog"), else the best `Accept-Language` match among `locales` (the framework may pick a code catalog's locale you don't list, such as `pt` for `pt-BR`). ui's own `ui.*` strings are not in the server's catalogs; to make them overridable, register them as a source in a provider's `boot()` (app code only, never an add-on):
 
 ```ts
 import { defineMessages } from '@strutvane/framework/core'
