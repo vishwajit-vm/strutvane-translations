@@ -78,9 +78,12 @@ type Untyped = (table: string, options?: Readonly<Record<string, unknown>>) => T
 const untyped = Model as unknown as Untyped
 
 describe('1. model routes only with the framework’s model catalog', () => {
-  it('finds no catalog on framework 0.5.8', async () => {
+  it('finds the framework’s own catalog on framework 0.6+', async () => {
+    // The dev dependency is framework 0.8, which binds ModelCatalogToken, so the catalog is found
+    // by name. On 0.5.8 the token does not exist and catalogOf() answers undefined; the tests
+    // cover that path with `catalog: false` (the provider's modelCatalog() override).
     const t = await translationsApp({ catalog: false })
-    expect(catalogOf(t.app)).toBeUndefined()
+    expect(catalogOf(t.app)).toBeDefined()
   })
 
   it('loads and authorizes with the catalog’s class and policy only', async () => {

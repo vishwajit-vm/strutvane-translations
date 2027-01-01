@@ -39,7 +39,7 @@ function output(): Out {
   return { lines, out: { success: push, info: push, warn: push, line: push, raw: push } }
 }
 
-type Command = { run(ctx: unknown): Promise<{ data: unknown }> }
+type Command = { readonly supportsDryRun?: boolean; run(ctx: unknown): Promise<{ data: unknown }> }
 
 function command(fx: TranslationsApp, name: string): Command {
   const found = fx.app.commands.find((c) => c.name === name) as Command | undefined
@@ -333,8 +333,15 @@ describe('translations:import, :export and :missing', () => {
       join(fx.basePath, 'lang', 'fr.json'),
       JSON.stringify({ locale: 'fr', messages: { 'nav.settings': 'Réglages' } }),
     )
-    const run = (file: string, flags: Record<string, unknown> = {}) =>
-      command(fx, 'translations:import').run({ args: { file }, flags, out })
+    // --dry-run is the CLI's global flag: it reaches the command as globals.dryRun.
+    const run = (file: string, { 'dry-run': dryRun, ...flags }: Record<string, unknown> = {}) =>
+      command(fx, 'translations:import').run({
+        args: { file },
+        flags,
+        globals: { dryRun: dryRun === true },
+        out,
+      })
+    expect(command(fx, 'translations:import').supportsDryRun).toBe(true)
     await run('lang/fr.json', { 'dry-run': true })
     expect(await fx.as(undefined, (s) => s.t('nav.settings', {}, { locale: 'fr' }))).toBe(
       'Settings',
