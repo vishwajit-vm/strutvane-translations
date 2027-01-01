@@ -1,6 +1,6 @@
 # @strutvane/translations
 
-Database-backed UI strings and translatable model content for [Strutvane](https://github.com/vishwajit-vm/strutvane) apps, in the spirit of `spatie/laravel-translation-loader` and `spatie/laravel-translatable`.
+Database-backed UI strings and translatable model content for [Strutvane](https://github.com/vishwajit-vm/strutvane) apps: translate your interface text from the database, and store each model field in several languages.
 
 > **Status: 0.1 on npm** (`npm install @strutvane/translations`). Design: hub [RFC-0039](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0039-translations.md) (accepted). Needs `@strutvane/framework` 0.5 or 0.6; PostgreSQL or SQLite (MySQL and MariaDB are [not supported in 0.1](#databases)).
 
