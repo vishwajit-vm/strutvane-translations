@@ -130,3 +130,9 @@ npm run ci   # Biome → tsc → Vitest with coverage → tsdown (SQLite and PGl
 ```
 
 MIT licensed. See [TRADEMARKS.md](TRADEMARKS.md) for the name and logo.
+
+## Author
+
+Strutvane is created and maintained by **Vishwajit Mall** — [@vishwajitvm](https://github.com/vishwajitvm) · vishwajitmall50@gmail.com
+
+Trademarks: see [TRADEMARKS.md](TRADEMARKS.md).
