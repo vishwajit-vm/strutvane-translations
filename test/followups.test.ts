@@ -6,14 +6,19 @@
  */
 import type { Policy } from '@strutvane/framework'
 import type { Actor } from '@strutvane/framework/contracts'
-import { defineMessages, type Messages, ResourceCatalogToken } from '@strutvane/framework/core'
+import {
+  defineMessages,
+  type Messages,
+  MessagesToken,
+  ResourceCatalogToken,
+} from '@strutvane/framework/core'
 import { Model, runWithTenant, sql } from '@strutvane/framework/database'
 import { describe, expect, it } from 'vitest'
 import { ISSUE_MESSAGES, isDatabaseFailure, isTranslationsError } from '../src/errors.ts'
 import { createHandlers } from '../src/http/handlers.ts'
 import { TRANSLATIONS_MESSAGES } from '../src/messages.ts'
 import { resourceTypeOf } from '../src/names.ts'
-import { frameworkFallbackLocale } from '../src/provider.ts'
+import { frameworkFallbackLocale, negotiableLocales } from '../src/provider.ts'
 import {
   assertNoHiddenFields,
   type CatalogLike,
@@ -587,10 +592,40 @@ describe('10. the bundle’s default locale', () => {
       (await t.json('GET', `${BASE}/bundle`, { headers: { 'accept-language': header } })).body[
         'locale'
       ]
-    // The framework negotiates against its catalogs (en, fr, pt): fr wins over de.
-    expect(await bundle('de, fr;q=0.5')).toBe('fr')
+    // Every listed locale is negotiated by the framework (#14), de included, though no code
+    // catalog translates anything into German: the client's order decides.
+    expect(await bundle('de, fr;q=0.5')).toBe('de')
+    expect(await bundle('fr, de;q=0.5')).toBe('fr')
     // pt is not enabled here: this package's own match finds pt-BR.
     expect(await bundle('pt-BR')).toBe('pt-BR')
+  })
+})
+
+describe('#14: a listed locale without a code catalog', () => {
+  const HINDI = { ...DEFAULT_SETTINGS, locales: ['en', 'hi'] }
+
+  it('is the request locale for Accept-Language: hi, so its overrides reach the bundle default and t()', async () => {
+    const t = await translationsApp({ settings: HINDI })
+    await t.as(undefined, (s) => s.set('hi', 'nav.home', 'मुखपृष्ठ'))
+    const res = await t.json('GET', `${BASE}/bundle`, { headers: { 'accept-language': 'hi-IN' } })
+    expect(res.body['locale']).toBe('hi')
+    expect((res.body['messages'] as Record<string, string>)['nav.home']).toBe('मुखपृष्ठ')
+    expect(await t.as(undefined, (s) => s.t('nav.home', {}, { locale: 'hi' }))).toBe('मुखपृष्ठ')
+    const messages = t.app.make(MessagesToken)
+    expect(messages.locales()).toContain('hi')
+    // The empty catalog changes no lookup: code strings still fall back to English.
+    expect(messages.format('nav.home', {}, { locale: 'hi' })).toBe('Home')
+    expect(messages.format('nav.home', {}, { locale: 'fr' })).toBe('Accueil')
+  })
+
+  it('registers an empty catalog per listed locale, never und, and unlisted locales stay unnegotiated', async () => {
+    const catalogs = negotiableLocales(resolveSettings({ locales: ['en', 'hi', 'und', 'pt-BR'] }))
+    expect(catalogs.map((c) => c.locale)).toEqual(['en', 'hi', 'pt-BR'])
+    for (const catalog of catalogs) expect(Object.keys(catalog.messages)).toEqual([])
+    const t = await translationsApp({ settings: HINDI })
+    expect(t.app.make(MessagesToken).locales()).not.toContain('de')
+    const res = await t.json('GET', `${BASE}/bundle`, { headers: { 'accept-language': 'de' } })
+    expect(res.body['locale']).toBe('en')
   })
 })
 

@@ -17,7 +17,9 @@ Database-backed UI strings and translatable model content for Strutvane apps (sp
 
 ## Gotchas
 
-- Overrides reach `translations().t()` and the bundle only: the framework's `MessagesToken` has no override layer (RFC §11 gap 1).
+- Overrides reach `translations().t()` and the bundle only: the framework's `MessagesToken` has no override layer (RFC §11 gap 1, framework#99).
+- The provider registers an empty catalog per listed locale (`negotiableLocales`) so the framework negotiates it (#14): a database-only language is a request locale. Never put keys in those catalogs.
+- `src/cli.ts` is the `strutvane.commands` module (`dist/cli.mjs`): `node strut` finds commands there, not from providers (#13); `test/cli.test.ts` checks every documented command resolves.
 - The key list comes from `Messages.missingKeys('und')` (no key-listing API, gap 5).
 - Two override tables: `translation_overrides` (global) and `tenant_translation_overrides` (tenant, only with tenancy). Scope comes from the request, never the body.
 - Model translations never store the fallback (source) locale: the column holds it.
