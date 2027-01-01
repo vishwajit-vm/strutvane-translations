@@ -177,10 +177,13 @@ function importCommand(options: CommandOptions): AnyCommand {
     details:
       'The file is { "locale": "fr", "messages": { "some.key": "Text" } }. Every entry is validated; nothing is written if one fails.',
     args: { file: { required: true, description: 'The JSON file, inside the app folder' } },
+    // --dry-run (validate only) is the CLI's global flag. Declaring it here too shadowed the
+    // global, and framework 0.6.2+ refuses --dry-run for a command that doesn't say it supports
+    // it (dry_run_unsupported), so `--dry-run` never reached the command.
+    supportsDryRun: true,
     flags: {
       tenant: { type: 'string', description: "Import into this tenant's overrides" },
       replace: { type: 'boolean', description: "Remove the scope's other overrides of the locale" },
-      'dry-run': { type: 'boolean', description: 'Validate only' },
     },
     examples: [
       'node strut translations:import lang/fr.json',
@@ -213,7 +216,7 @@ function importCommand(options: CommandOptions): AnyCommand {
           {
             scope,
             mode: ctx.flags.replace === true ? 'replace' : 'merge',
-            dryRun: ctx.flags['dry-run'] === true,
+            dryRun: ctx.globals.dryRun === true,
           },
         ),
       ).catch((error: unknown) => {

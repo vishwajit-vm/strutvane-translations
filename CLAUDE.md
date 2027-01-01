@@ -8,7 +8,7 @@ Project memory for Claude Code in this repository. Keep it short, accurate and c
 
 ## What this repo is
 
-Database-backed UI strings and translatable model content for Strutvane apps (spatie/laravel-translation-loader + spatie/laravel-translatable): per-locale overrides of catalog strings, app-wide and per tenant, merged over the RFC-0003 code catalogs; per-model side tables (`post_translations`) for translated fields; a locale bundle endpoint with `ETag`; flat-JSON import/export; a missing-key report; two read-only admin screens. An **add-on**: depends only on `@strutvane/framework` (peer + dev, `^0.5.0`; dev pinned to 0.5.8) through its public subpaths, never on another add-on. Design: hub RFC-0039 (`docs/rfcs/0039-translations.md`), accepted in hub#97 (decision #169); §17 lists the amendments this branch adopted.
+Database-backed UI strings and translatable model content for Strutvane apps (spatie/laravel-translation-loader + spatie/laravel-translatable): per-locale overrides of catalog strings, app-wide and per tenant, merged over the RFC-0003 code catalogs; per-model side tables (`post_translations`) for translated fields; a locale bundle endpoint with `ETag`; flat-JSON import/export; a missing-key report; two read-only admin screens. An **add-on**: depends only on `@strutvane/framework` (peer + dev, `^0.5.0`; dev pinned to 0.8.0) through its public subpaths, never on another add-on. Design: hub RFC-0039 (`docs/rfcs/0039-translations.md`), accepted in hub#97 (decision #169); §17 lists the amendments this branch adopted.
 
 ## Status
 
